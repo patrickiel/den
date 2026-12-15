@@ -58,6 +58,59 @@ const CONTEXT: &str = "Terminal";
 /// Space between the panel's edge and the grid.
 const PADDING: Pixels = px(4.);
 
+/// A button's number in a mouse report.
+fn button_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        _ => None,
+    }
+}
+
+/// A mouse event at a screen cell, in the encoding the program asked for:
+/// `code` is the button (0 left, 1 middle, 2 right, 3 none, 64/65 the
+/// wheel) with the modifier and motion bits, `pressed` false for a release.
+/// None past the cells the encoding can name.
+fn mouse_report(
+    mode: TermMode,
+    code: u8,
+    pressed: bool,
+    row: usize,
+    col: usize,
+) -> Option<Vec<u8>> {
+    let (col, row) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{code};{col};{row}{end}").into_bytes());
+    }
+    // The older encodings name no button on release.
+    let code = if pressed { code } else { code & !0b11 | 3 };
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        let value = |v: usize| char::from_u32(32 + v as u32);
+        (col <= 2015 && row <= 2015).then(|| {
+            let mut report = String::from("\x1b[M");
+            report.extend(
+                [value(code as usize), value(col), value(row)]
+                    .into_iter()
+                    .flatten(),
+            );
+            report.into_bytes()
+        })
+    } else {
+        (col <= 223 && row <= 223).then(|| {
+            let mut report = b"\x1b[M".to_vec();
+            report.extend([32 + code, 32 + col as u8, 32 + row as u8]);
+            report
+        })
+    }
+}
+
+/// The modifier bits of a mouse report: Shift, Alt (meta) and Ctrl.
+fn modifier_bits(modifiers: &Modifiers) -> u8 {
+    (modifiers.shift as u8) * 4 + (modifiers.alt as u8) * 8 + (modifiers.control as u8) * 16
+}
+
 /// Bytes for the shell, from a key the app binds elsewhere (Tab, a Ctrl+W
 /// that closes tabs): bound again in the terminal's context so they reach
 /// the shell.
@@ -378,6 +431,11 @@ pub struct TerminalPanel {
     /// Where the selection was last dragged to; a move within that cell
     /// changes nothing.
     drag_at: Option<(GridPoint, GridSide)>,
+    /// The program has the mouse (Codex, vim, htop): the button it was told
+    /// is held, and the cell it last heard of, so a move within it sends
+    /// nothing.
+    app_button: Option<MouseButton>,
+    app_mouse_at: Option<(usize, usize)>,
     osc: osc::OscScanner,
     /// Names this terminal to the agent hooks.
     hook_id: u64,
@@ -488,6 +546,8 @@ impl TerminalPanel {
             link_cache: None,
             no_link_at: None,
             drag_at: None,
+            app_button: None,
+            app_mouse_at: None,
             osc: osc::OscScanner::default(),
             hook_id: NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             last_alert: None,
@@ -1109,20 +1169,9 @@ impl TerminalPanel {
         if mode.intersects(TermMode::MOUSE_MODE) {
             // The program asked for the mouse: real wheel events (SGR or X10).
             let (_, _, row, col) = self.cell_at(event.position);
-            let button = if lines > 0 { 64 } else { 65 };
+            let button = (if lines > 0 { 64 } else { 65 }) | modifier_bits(&event.modifiers);
             for _ in 0..lines.unsigned_abs().min(10) {
-                let report = if mode.contains(TermMode::SGR_MOUSE) {
-                    format!("\x1b[<{button};{};{}M", col + 1, row + 1)
-                } else {
-                    let byte = |v: usize| char::from_u32(32 + v.min(222) as u32).unwrap_or(' ');
-                    format!(
-                        "\x1b[M{}{}{}",
-                        byte(button as usize),
-                        byte(col + 1),
-                        byte(row + 1)
-                    )
-                };
-                self.write(report.as_bytes());
+                self.report_mouse(button, true, row, col);
             }
         } else if mode.contains(TermMode::ALT_SCREEN) {
             // A full-screen program that scrolls itself (Claude Code): pages,
@@ -1143,6 +1192,66 @@ impl TerminalPanel {
 
     // -- Mouse ---------------------------------------------------------------
 
+    /// Whether clicks go to the program, which asked for the mouse: all but
+    /// a Shift+click, which selects in den as in other terminals.
+    fn app_has_mouse(&self, modifiers: &Modifiers) -> bool {
+        !modifiers.shift && self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Tell the program of a mouse event at a screen cell.
+    fn report_mouse(&mut self, code: u8, pressed: bool, row: usize, col: usize) {
+        if let Some(report) = mouse_report(*self.term.mode(), code, pressed, row, col) {
+            self.write(&report);
+        }
+    }
+
+    /// A button pressed while the program has the mouse.
+    fn app_mouse_down(&mut self, event: &MouseDownEvent) {
+        let Some(code) = button_code(event.button) else {
+            return;
+        };
+        let (_, _, row, col) = self.cell_at(event.position);
+        // A button still held (released outside den) goes up first.
+        if let Some(held) = self.app_button.take()
+            && let Some(held) = button_code(held)
+        {
+            self.report_mouse(held, false, row, col);
+        }
+        self.app_button = Some(event.button);
+        self.app_mouse_at = Some((row, col));
+        self.report_mouse(code | modifier_bits(&event.modifiers), true, row, col);
+    }
+
+    /// A button released: the program hears of it if it heard it go down.
+    fn app_mouse_up(&mut self, event: &MouseUpEvent) {
+        if self.app_button != Some(event.button) {
+            return;
+        }
+        self.app_button = None;
+        if let Some(code) = button_code(event.button) {
+            let (_, _, row, col) = self.cell_at(event.position);
+            self.app_mouse_at = Some((row, col));
+            self.report_mouse(code | modifier_bits(&event.modifiers), false, row, col);
+        }
+    }
+
+    /// The pointer moved: the program hears of it while a button it knows
+    /// of is held (drag tracking) or always (motion tracking), once a cell.
+    fn app_mouse_move(&mut self, event: &MouseMoveEvent) {
+        let mode = *self.term.mode();
+        let code = match self.app_button.and_then(button_code) {
+            Some(code) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => code,
+            None if mode.contains(TermMode::MOUSE_MOTION) && event.pressed_button.is_none() => 3,
+            _ => return,
+        };
+        let (_, _, row, col) = self.cell_at(event.position);
+        if self.app_mouse_at == Some((row, col)) {
+            return;
+        }
+        self.app_mouse_at = Some((row, col));
+        self.report_mouse(code | 32 | modifier_bits(&event.modifiers), true, row, col);
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1153,7 +1262,18 @@ impl TerminalPanel {
         if event.modifiers.secondary() {
             if let Some((_, _, link)) = self.link_at(event.position) {
                 self.open_link(link, cx);
+                return;
             }
+            // No link of den's: Ctrl+click is the program's, if it has the
+            // mouse (Codex opens its own links so).
+            if !self.app_has_mouse(&event.modifiers) {
+                return;
+            }
+        }
+        if self.app_has_mouse(&event.modifiers) {
+            self.term.selection = None;
+            self.app_mouse_down(event);
+            cx.notify();
             return;
         }
         let (point, side, _, _) = self.cell_at(event.position);
@@ -1169,6 +1289,9 @@ impl TerminalPanel {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !event.modifiers.shift {
+            self.app_mouse_move(event);
+        }
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
             let (point, side, _, _) = self.cell_at(event.position);
             if self.drag_at != Some((point, side)) {
@@ -1191,7 +1314,11 @@ impl TerminalPanel {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.app_mouse_up(event);
+        if event.button != MouseButton::Left {
+            return;
+        }
         self.selecting = false;
         // A click without a drag selects nothing.
         if self.term.selection.as_ref().is_none_or(Selection::is_empty) {
@@ -1219,6 +1346,25 @@ impl TerminalPanel {
             .collect()
     }
 
+    /// The target of the hyperlink (OSC 8) at a screen cell, with the
+    /// columns of the row it covers.
+    fn hyperlink_at(&self, row: usize, col: usize) -> Option<(Range<usize>, String)> {
+        let offset = self.term.grid().display_offset() as i32;
+        let line = &self.term.grid()[Line(row as i32 - offset)];
+        let columns = self.columns.min(line.len());
+        let link = line[Column(col)].hyperlink()?;
+        let same = |c: usize| line[Column(c)].hyperlink().as_ref() == Some(&link);
+        let mut start = col;
+        while start > 0 && same(start - 1) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < columns && same(end) {
+            end += 1;
+        }
+        Some((start..end, link.uri().to_string()))
+    }
+
     /// The link under `position`, remembered (with the cells that have none)
     /// while the pointer moves over the same screen: finding one reads the
     /// row and asks the disk.
@@ -1233,11 +1379,17 @@ impl TerminalPanel {
         if self.no_link_at == Some((row, col)) {
             return None;
         }
-        let text = self.row_text(row);
         // (A path on a server cannot be asked about from here.)
         let remote = self.served.is_some();
-        let found = links::find(&text, col, &self.cwd, |path| !remote && path.is_file())
-            .map(|(range, link)| (row, range, link));
+        let exists = |path: &Path| !remote && path.is_file();
+        let found = match self.hyperlink_at(row, col) {
+            // A hyperlink the program wrote around its text (OSC 8).
+            Some((range, uri)) => {
+                links::from_uri(&uri, &self.cwd, exists).map(|link| (row, range, link))
+            }
+            None => links::find(&self.row_text(row), col, &self.cwd, exists)
+                .map(|(range, link)| (row, range, link)),
+        };
         match &found {
             Some(hit) => self.link_cache = Some(hit.clone()),
             None => self.no_link_at = Some((row, col)),
@@ -1590,12 +1742,39 @@ impl Render for TerminalPanel {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            // Right-click copies a selection, else pastes, as in den.
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            // A release outside the view still lets go of the program's button.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event, _, _| this.app_mouse_up(event)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, event, _, _| this.app_mouse_up(event)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, event, _, _| this.app_mouse_up(event)),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    if this.app_has_mouse(&event.modifiers) {
+                        this.app_mouse_down(event);
+                    }
+                }),
+            )
+            // Right-click copies a selection, else pastes, as in den; the
+            // program's, if it has the mouse.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window, cx);
-                    if !this.copy(cx) {
+                    if this.app_has_mouse(&event.modifiers) {
+                        this.app_mouse_down(event);
+                    } else if !this.copy(cx) {
                         this.paste(cx);
                     }
                 }),
@@ -1630,9 +1809,40 @@ impl Render for TerminalPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, GridSize, Listener, Processor, Term, TermEvent, colors, is_prompt_title, is_shell,
-        restored_command, tail_text,
+        Config, GridSize, Listener, Processor, Term, TermEvent, TermMode, colors, is_prompt_title,
+        is_shell, mouse_report, restored_command, tail_text,
     };
+
+    #[test]
+    fn mouse_reports_in_each_encoding() {
+        let sgr = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        // A Ctrl+click at the fifth column of the third row, and its release.
+        assert_eq!(mouse_report(sgr, 16, true, 2, 4).unwrap(), b"\x1b[<16;5;3M");
+        assert_eq!(
+            mouse_report(sgr, 16, false, 2, 4).unwrap(),
+            b"\x1b[<16;5;3m"
+        );
+        // A move with no button held.
+        assert_eq!(mouse_report(sgr, 35, true, 0, 0).unwrap(), b"\x1b[<35;1;1M");
+
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            mouse_report(x10, 2, true, 0, 0).unwrap(),
+            b"\x1b[M\x22\x21\x21"
+        );
+        // A release is button 3, its modifiers kept.
+        assert_eq!(
+            mouse_report(x10, 16, false, 0, 0).unwrap(),
+            b"\x1b[M\x33\x21\x21"
+        );
+        assert!(mouse_report(x10, 0, true, 0, 223).is_none());
+
+        let utf8 = TermMode::MOUSE_REPORT_CLICK | TermMode::UTF8_MOUSE;
+        assert_eq!(
+            mouse_report(utf8, 0, true, 0, 299).unwrap(),
+            "\x1b[M \u{14c}!".as_bytes()
+        );
+    }
 
     #[test]
     fn codex_tabs_restore_their_saved_conversation_and_legacy_commands() {
