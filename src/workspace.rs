@@ -346,6 +346,8 @@ pub struct Workspace {
     /// the first is the tab strips' button.
     pub(crate) dev_servers: Vec<crate::backend::dev_server::DevServer>,
     _dev_server_task: Option<Task<()>>,
+    /// The terminal each extension task key last ran in (`run_in_terminal`).
+    task_terminals: HashMap<String, PaneId>,
     _watcher: Option<watch::Watcher>,
     _watch_task: Option<Task<()>>,
     /// For a folder on a server, den's link to the server as last seen:
@@ -538,6 +540,7 @@ impl Workspace {
             repo,
             dev_servers: Vec::new(),
             _dev_server_task: None,
+            task_terminals: HashMap::new(),
             _watcher: None,
             _watch_task: None,
             _save_task: None,
@@ -806,16 +809,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_pane_at(pane, group, None, focus, window, cx);
+    }
+
+    /// `add_pane` at tab `ix` of `group` (else last), giving the new id.
+    fn add_pane_at<T: Pane>(
+        &mut self,
+        pane: Entity<T>,
+        group: NodeId,
+        ix: Option<usize>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
         let id = self.tree.mint();
         let pane: PaneRef = std::rc::Rc::new(pane);
         self.track(id, pane, window, cx);
         self.shown.push(id);
-        self.tree.add_tab(group, id, None, true);
+        self.tree.add_tab(group, id, ix, true);
         self.set_active_group(group, cx);
         if focus {
             self.focus_pane(id, window, cx);
         }
         self.changed(cx);
+        id
     }
 
     pub(crate) fn show_pane(
@@ -2389,15 +2406,26 @@ impl Workspace {
     }
 
     /// An extension's `run_in_terminal`: a shell in `cwd` (else the root)
-    /// running `command`, where terminals go.
+    /// running `command`, where terminals go. With a `key`, in place of the
+    /// terminal that key last ran in, which closes, while it is open.
     pub(crate) fn run_in_terminal(
         &mut self,
         command: String,
         cwd: Option<PathBuf>,
+        key: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let group = self.target_group(Kind::Terminals);
+        let old = key
+            .as_ref()
+            .and_then(|key| self.task_terminals.get(key).copied())
+            .filter(|pane| self.pane_as::<TerminalPanel>(*pane).is_some());
+        let place = old.and_then(|pane| {
+            let group = self.tree.group_of(pane)?;
+            let ix = self.tree.tabs(group).iter().position(|p| *p == pane);
+            Some((group, ix))
+        });
+        let (group, ix) = place.unwrap_or_else(|| (self.target_group(Kind::Terminals), None));
         // A plain shell, so the session brings it back as one rather than
         // running the command again.
         let launch = Launch {
@@ -2408,7 +2436,14 @@ impl Workspace {
             agent: false,
             server: None,
         };
-        self.add_terminal(launch, group, window, cx);
+        let terminal = cx.new(|cx| TerminalPanel::new(launch, window, cx));
+        let pane = self.add_pane_at(terminal, group, ix, true, window, cx);
+        if let Some(old) = old {
+            self.close_pane(old, cx);
+        }
+        if let Some(key) = key {
+            self.task_terminals.insert(key, pane);
+        }
     }
 
     /// A shell starting in `dir` (Open Terminal Here).

@@ -378,9 +378,12 @@ fn on_report(report: Report, cx: &mut App) {
             }
             return;
         }
-        Report::Run { root, command, cwd } => {
-            return run_in_terminal(Path::new(&root), command, cwd.map(PathBuf::from), cx);
-        }
+        Report::Run {
+            root,
+            command,
+            cwd,
+            key,
+        } => return run_in_terminal(Path::new(&root), command, cwd.map(PathBuf::from), key, cx),
         Report::OpenFile {
             root,
             path,
@@ -653,9 +656,15 @@ fn in_window(
     });
 }
 
-fn run_in_terminal(root: &Path, command: String, cwd: Option<PathBuf>, cx: &mut App) {
+fn run_in_terminal(
+    root: &Path,
+    command: String,
+    cwd: Option<PathBuf>,
+    key: Option<String>,
+    cx: &mut App,
+) {
     in_window(root, "run_in_terminal", cx, |workspace, window, cx| {
-        workspace.run_in_terminal(command, cwd, window, cx)
+        workspace.run_in_terminal(command, cwd, key, window, cx)
     });
 }
 

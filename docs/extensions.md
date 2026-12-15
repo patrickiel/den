@@ -179,6 +179,7 @@ All three methods run on the extension's own thread, one at a time. While `event
 | `toast(message)` | Shows a notification in den's window, titled with the extension's name |
 | `set_buttons(root, &[Button])` | Sets the extension's title-bar and Source Control buttons for the windows on `root`; see [Title-bar buttons](#title-bar-buttons) |
 | `run_in_terminal(root, command, cwd)` | Opens a terminal tab in the window on `root` and runs `command` in its shell (PowerShell by default), in `cwd` or else the root |
+| `run_in_task_terminal(root, key, command, cwd)` | As `run_in_terminal`, in place of the tab `key` last ran in, which closes (stopping what it runs) if it is still open: one tab per task, not one per run |
 | `open_file(root, path, line)` | Opens `path` in an editor tab of the window on `root` (or switches to its tab), at `line` (from 1) if given, scrolled to the top. A relative path counts from `root`. |
 | `open_browser(root, url, tab)` | Opens `url` in the system's browser; `tab` is no longer used |
 | `browser_script(root, tab, script)` | Does nothing: den has no browser tabs of its own since 0.32, and can't run scripts in the system's browser |

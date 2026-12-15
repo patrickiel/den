@@ -141,11 +141,13 @@ pub enum Report {
         root: String,
         buttons: Vec<Button>,
     },
-    /// A command to run in a new terminal of the window on `root`.
+    /// A command to run in a new terminal of the window on `root`; with a
+    /// key, in place of the terminal that key had there.
     Run {
         root: String,
         command: String,
         cwd: Option<String>,
+        key: Option<String>,
     },
     /// A file to open in the window on `root`, at a position if given.
     OpenFile {
@@ -370,7 +372,14 @@ impl HostCtx {
                     string(args, "command", method)?,
                 );
                 let cwd = args["cwd"].as_str().map(str::to_string);
-                self.report(Report::Run { root, command, cwd })
+                // Each extension's keys its own.
+                let key = args["key"].as_str().map(|key| format!("{}/{key}", self.id));
+                self.report(Report::Run {
+                    root,
+                    command,
+                    cwd,
+                    key,
+                })
             }
             "open_file" => {
                 let (root, path) = (string(args, "root", method)?, string(args, "path", method)?);
@@ -1073,7 +1082,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(rx.try_recv().unwrap(), Report::Run { command, cwd: None, .. } if command == "cargo build")
+            matches!(rx.try_recv().unwrap(), Report::Run { command, cwd: None, key: None, .. } if command == "cargo build")
+        );
+        ctx.call(
+            "run_in_terminal",
+            &json!({ "root": "C:/p", "command": "cargo test", "key": "test" }),
+        )
+        .unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), Report::Run { key: Some(key), .. } if key.ends_with("/test"))
         );
         assert!(
             ctx.call("run_in_terminal", &json!({ "root": "C:/p" }))

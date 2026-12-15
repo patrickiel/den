@@ -490,7 +490,7 @@ impl Host {
     /// Run a host method. The methods of this [`API_VERSION`]: `log`
     /// (`{"message"}`), `toast` (`{"message"}`), `info` (no args),
     /// `set_buttons` (`{"root", "buttons"}`), `run_in_terminal`
-    /// (`{"root", "command", "cwd"?}`) and `open_file`
+    /// (`{"root", "command", "cwd"?, "key"?}`) and `open_file`
     /// (`{"root", "path", "line"?, "column"?}`), `open_browser`
     /// (`{"root", "url", "tab"?}`) and `browser_script`
     /// (`{"root", "tab", "script"}`), for views `open_view`
@@ -554,6 +554,25 @@ impl Host {
         self.call(
             "run_in_terminal",
             serde_json::json!({ "root": root, "command": command, "cwd": cwd }),
+        )
+        .map(drop)
+    }
+
+    /// As [`run_in_terminal`](Self::run_in_terminal), in the tab kept for
+    /// `key` (a task's name, say): the tab `key` ran in before, if it is
+    /// still open, closes, stopping what it runs, and the new one takes its
+    /// place. So running a task again leaves one tab for it, not one per run.
+    /// A den before 0.47 opens a new tab each time.
+    pub fn run_in_task_terminal(
+        &self,
+        root: &str,
+        key: &str,
+        command: &str,
+        cwd: Option<&str>,
+    ) -> Result<(), String> {
+        self.call(
+            "run_in_terminal",
+            serde_json::json!({ "root": root, "command": command, "cwd": cwd, "key": key }),
         )
         .map(drop)
     }
