@@ -204,6 +204,9 @@ pub fn is_git_state(path: &Path) -> bool {
     match rest.first().map(String::as_str) {
         Some("index" | "HEAD" | "MERGE_HEAD" | "FETCH_HEAD" | "ORIG_HEAD" | "config") => true,
         Some("refs") => true,
+        // A worktree added or removed, or switched (`worktrees/<name>/HEAD`);
+        // not each one's index, which its own work keeps rewriting.
+        Some("worktrees") => rest.len() <= 2 || rest[2] == "HEAD",
         _ => false,
     }
 }
@@ -241,6 +244,9 @@ mod tests {
         assert!(is_git_state(Path::new("/r/.git/refs/heads/main")));
         assert!(is_git_state(Path::new("/r/.git/config")));
         assert!(!is_git_state(Path::new("/r/.git/objects/ab/cdef")));
+        assert!(is_git_state(Path::new("/r/.git/worktrees/fix")));
+        assert!(is_git_state(Path::new("/r/.git/worktrees/fix/HEAD")));
+        assert!(!is_git_state(Path::new("/r/.git/worktrees/fix/index")));
         assert!(!is_git_state(Path::new("/r/src/main.rs")));
         assert!(in_git_dir(Path::new("/r/.git/objects/ab")));
         assert!(!in_git_dir(Path::new("/r/src/git.rs")));

@@ -1,16 +1,19 @@
 {
-  // The repo's GitHub pages, as buttons in den's title bar (Task Buttons) or
-  // VS Code's status bar (actboy168.tasks).
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "GitHub: repo",
+      "label": "$(github) Repo",
       "type": "shell",
-      "command": "start https://github.com/patrickiel/den",
-      "linux": { "command": "xdg-open https://github.com/patrickiel/den" },
-      "osx": { "command": "open https://github.com/patrickiel/den" },
-      "presentation": { "reveal": "never" },
-      "options": { "statusbar": { "label": "$(github)", "detail": "Open patrickiel/den on GitHub" } }
+      "command": "xdg-open 'https://github.com/patrickiel/den'",
+      "problemMatcher": [],
+      "icon": { "id": "github", "color": "terminal.ansiWhite" }
+    },
+    {
+      "label": "$(play-circle) Actions",
+      "type": "shell",
+      "command": "xdg-open 'https://github.com/patrickiel/den/actions'",
+      "problemMatcher": [],
+      "icon": { "id": "play-circle", "color": "terminal.ansiWhite" }
     }
   ]
 }

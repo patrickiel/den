@@ -6,6 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 use den_extension::view::Graph;
@@ -31,7 +32,7 @@ use crate::{
         git::{self, FileStatus, RefKind},
     },
     git_graph,
-    repo::{Repo, RepoState, SyncKind},
+    repo::{Repo, RepoState, SyncKind, WorktreeRow},
     ui::menu_action,
 };
 
@@ -755,6 +756,15 @@ impl ScmView {
         let scoped = repo.scoped();
         let handle = self.repo.clone();
         let weak = cx.weak_entity();
+        let worktrees = repo.worktrees.clone();
+        let worktree_button = self.worktree_button(&worktrees, cx);
+        // A branch another worktree has checked out cannot be checked out
+        // here: its row opens that worktree instead.
+        let elsewhere: HashMap<String, PathBuf> = worktrees
+            .iter()
+            .filter(|row| !row.current)
+            .filter_map(|row| Some((row.tree.branch.clone()?, row.tree.path.clone())))
+            .collect();
 
         let branch_button = Button::new("branch")
             .ghost()
@@ -774,6 +784,16 @@ impl ScmView {
                     .unwrap_or_default();
                 for branch in branches {
                     let handle = handle.clone();
+                    if let Some(path) = elsewhere.get(&branch.name).filter(|_| !branch.remote) {
+                        let label = format!("{} → {}", branch.name, folder_name(path));
+                        let path = path.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .icon(Icon::new(IconName::FolderGit2))
+                                .on_click(move |_, _, cx| open_worktree(&path, cx)),
+                        );
+                        continue;
+                    }
                     let label = if branch.remote {
                         format!("{} (remote)", branch.name)
                     } else {
@@ -920,6 +940,7 @@ impl ScmView {
                     .pb_1()
                     .gap_1()
                     .text_sm()
+                    .children(worktree_button)
                     .child(branch_button)
                     // The window is on a folder inside the repository (a
                     // monorepo): a switch limits everything to that folder.
@@ -953,6 +974,124 @@ impl ScmView {
                         )
                     }),
             )
+    }
+
+    /// The worktree menu, while the repository has more than its own folder:
+    /// the worktrees with work in them (an agent's, one of your own), each a
+    /// click from a tab of its own; the finished ones out of the way, and
+    /// cleaned up in one go.
+    fn worktree_button(
+        &self,
+        worktrees: &Arc<Vec<WorktreeRow>>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let current = worktrees.iter().find(|row| row.current)?;
+        let finished = worktrees.iter().filter(|row| row.finished).count();
+        let active = worktrees.len() - finished - 1;
+        let tooltip = match finished {
+            0 => format!("Worktrees: {active} besides this one"),
+            _ => format!("Worktrees: {active} besides this one, {finished} finished"),
+        };
+        let worktrees = worktrees.clone();
+        let weak = cx.weak_entity();
+        Some(
+            Button::new("worktree")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::FolderGit2))
+                .label(folder_name(&current.tree.path))
+                .tooltip(tooltip)
+                .dropdown_menu(move |menu, window, cx| {
+                    let mut menu = menu.label("WORKTREES").max_h(px(420.)).scrollable(true);
+                    for row in worktrees.iter().filter(|row| !row.finished) {
+                        menu = menu.item(worktree_item(row));
+                    }
+                    let finished: Vec<WorktreeRow> = worktrees
+                        .iter()
+                        .filter(|row| row.finished)
+                        .cloned()
+                        .collect();
+                    if finished.is_empty() {
+                        return menu;
+                    }
+                    let rows = finished.clone();
+                    menu = menu.submenu(
+                        format!("Finished ({})", finished.len()),
+                        window,
+                        cx,
+                        move |mut menu, _, _| {
+                            menu = menu
+                                .label("MERGED, NO CHANGES")
+                                .max_h(px(420.))
+                                .scrollable(true);
+                            for row in &rows {
+                                menu = menu.item(worktree_item(row));
+                            }
+                            menu
+                        },
+                    );
+                    // Not one a tab has open: its folder goes.
+                    let removable: Vec<git::Worktree> = finished
+                        .into_iter()
+                        .filter(|row| crate::extensions::workspace_on(&row.tree.path, cx).is_none())
+                        .map(|row| row.tree)
+                        .collect();
+                    if removable.is_empty() {
+                        return menu;
+                    }
+                    let weak = weak.clone();
+                    let label = match removable.len() {
+                        1 => "Clean Up 1 Finished Worktree…".to_string(),
+                        n => format!("Clean Up {n} Finished Worktrees…"),
+                    };
+                    menu.separator().item(
+                        PopupMenuItem::new(label)
+                            .icon(Icon::new(IconName::BrushCleaning))
+                            .on_click(move |_, window, cx| {
+                                let trees = removable.clone();
+                                _ = weak.update(cx, |this, cx| {
+                                    this.confirm_clean_up(trees, window, cx)
+                                });
+                            }),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Removing worktrees asks first: their folders go.
+    fn confirm_clean_up(
+        &mut self,
+        trees: Vec<git::Worktree>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = self.repo.clone();
+        let what = match trees.len() {
+            1 => format!("Remove the worktree {}?", folder_name(&trees[0].path)),
+            n => format!("Remove {n} finished worktrees?"),
+        };
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let repo = repo.clone();
+            let trees = trees.clone();
+            dialog
+                .title("Clean Up Worktrees")
+                .description(format!(
+                    "{what} Their work is merged and no tracked file is changed. Their folders \
+                     are deleted, and their branches too where git sees them merged. git keeps \
+                     any that hold untracked files."
+                ))
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let trees = trees.clone();
+                    report(
+                        repo.update(cx, |repo, cx| repo.remove_worktrees(trees, cx)),
+                        window,
+                        cx,
+                    );
+                    true
+                })
+        });
     }
 
     /// The extensions' buttons for this panel, as icons like den's own.
@@ -2162,6 +2301,50 @@ impl ScmView {
 }
 
 /// Show why an operation did not start, when it did not.
+/// A folder's last name, for a worktree's row.
+fn folder_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// Open a worktree in a tab of its own, or bring forward the tab it has.
+fn open_worktree(path: &std::path::Path, cx: &mut App) {
+    crate::open_workspace(crate::settings::local_root(path.to_path_buf()), cx);
+}
+
+/// A worktree's row: its folder, then its branch (else its commit) and the
+/// agent that made it, when where it is tells.
+fn worktree_item(row: &WorktreeRow) -> PopupMenuItem {
+    let name = folder_name(&row.tree.path);
+    let mut detail = match &row.tree.branch {
+        Some(branch) => branch.clone(),
+        None => row.tree.head.chars().take(7).collect(),
+    };
+    if let Some(agent) = git::worktree_agent(&row.tree.path) {
+        detail = format!("{detail} · {agent}");
+    }
+    if row.tree.prunable {
+        detail = format!("{detail} · folder gone");
+    }
+    let (path, current, gone) = (row.tree.path.clone(), row.current, row.tree.prunable);
+    PopupMenuItem::element(move |_, cx| {
+        h_flex().gap_2().child(name.clone()).child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(detail.clone()),
+        )
+    })
+    .checked(current)
+    .disabled(gone)
+    .on_click(move |_, _, cx| {
+        if !current {
+            open_worktree(&path, cx);
+        }
+    })
+}
+
 fn report(started: Result<(), &'static str>, window: &mut Window, cx: &mut App) {
     if let Err(why) = started {
         crate::toast::push(window, why, cx);

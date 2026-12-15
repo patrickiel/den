@@ -84,6 +84,9 @@ pub struct Repo {
     pub uncommitted: Option<usize>,
     /// The GitHub repository the remote is, as `(owner, repo)`.
     pub github: Option<(String, String)>,
+    /// The repository's worktrees, the main one first; empty while it has
+    /// only the one.
+    pub worktrees: Arc<Vec<WorktreeRow>>,
     /// `origin/main`, else a local `main`: the commits are listed from it too.
     default_branch: Option<String>,
     /// The last operation's failure, with git's message.
@@ -124,6 +127,17 @@ struct Index {
     ignored: HashSet<String>,
 }
 
+/// A worktree of the repository, as Source Control lists it.
+#[derive(Clone, Debug)]
+pub struct WorktreeRow {
+    pub tree: git::Worktree,
+    /// The one this window is on.
+    pub current: bool,
+    /// Merged, with no tracked file changed: nothing left to bring in, so
+    /// out of the way and up for cleaning up ([`git::worktree_finished`]).
+    pub finished: bool,
+}
+
 /// What a refresh read.
 struct Loaded {
     top: PathBuf,
@@ -134,6 +148,7 @@ struct Loaded {
     layout: git_graph::Layout,
     uncommitted: Option<usize>,
     index: Index,
+    worktrees: Arc<Vec<WorktreeRow>>,
 }
 
 impl Repo {
@@ -147,6 +162,7 @@ impl Repo {
             lanes: Vec::new(),
             uncommitted: None,
             github: None,
+            worktrees: Arc::new(Vec::new()),
             default_branch: None,
             error: None,
             notice: None,
@@ -257,10 +273,11 @@ impl Repo {
             .map(Path::to_path_buf)
             .filter(|_| level < Refresh::Reload);
         let (root, count, scoped) = (self.root.clone(), self.commit_count, self.scoped);
-        let (default_branch, github, commits) = (
+        let (default_branch, github, commits, worktrees) = (
             self.default_branch.clone(),
             self.github.clone(),
             self.commits.clone(),
+            self.worktrees.clone(),
         );
         self._refresh = Some(cx.spawn(async move |this, cx| {
             let result = crate::remote::spawn_on(
@@ -300,6 +317,12 @@ impl Repo {
                             .or_else(|_| git::log(&top, &["HEAD".into()], count, 0, scope));
                         Arc::new(log.unwrap_or_default())
                     };
+                    // Files changing leave the worktrees as they were.
+                    let worktrees = if level == Refresh::Status && !reload {
+                        worktrees
+                    } else {
+                        Arc::new(load_worktrees(&top, default_branch.as_deref()))
+                    };
                     let (layout, uncommitted) = lay_out(&status, &commits);
                     let index = index(&top, &status);
                     Ok::<_, Error>(Some(Loaded {
@@ -311,6 +334,7 @@ impl Repo {
                         layout,
                         uncommitted,
                         index,
+                        worktrees,
                     }))
                 },
             )
@@ -339,6 +363,7 @@ impl Repo {
         self.uncommitted = loaded.uncommitted;
         self.default_branch = loaded.default_branch;
         self.github = loaded.github;
+        self.worktrees = loaded.worktrees;
         self.state = RepoState::Ready {
             top: loaded.top,
             status: Arc::new(loaded.status),
@@ -535,6 +560,35 @@ impl Repo {
         )
     }
 
+    /// Remove these finished worktrees, and their merged branches. git
+    /// keeps any that hold untracked files or a lock: a notice says so.
+    pub fn remove_worktrees(
+        &mut self,
+        trees: Vec<git::Worktree>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.syncing.is_some() {
+            return Err("Wait for the pull or push to finish first.");
+        }
+        let asked = trees.len();
+        self.start(
+            "Removing worktrees…",
+            move |top| {
+                let removed = git::remove_worktrees(top, &trees);
+                Ok((removed < asked).then(|| {
+                    let kept = asked - removed;
+                    format!(
+                        "Removed {removed} of {asked} finished worktrees. git kept {kept}: \
+                         {} untracked files or a lock.",
+                        if kept == 1 { "it holds" } else { "they hold" }
+                    )
+                }))
+            },
+            cx,
+        );
+        Ok(())
+    }
+
     /// Push after the commit that is running now.
     pub fn push_after_commit(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -580,6 +634,36 @@ impl Repo {
         self.notice = None;
         cx.notify();
     }
+}
+
+/// The worktrees of the repository at `top`, each with whether it is
+/// finished; none while it has only its own folder.
+fn load_worktrees(top: &Path, default_branch: Option<&str>) -> Vec<WorktreeRow> {
+    let trees = git::worktrees(top).unwrap_or_default();
+    if trees.len() < 2 {
+        return Vec::new();
+    }
+    // Merged means in the default branch, or in what the main folder has
+    // checked out (merged there and not pushed yet).
+    let main_head = trees[0].head.clone();
+    let bases: Vec<&str> = default_branch
+        .into_iter()
+        .chain(Some(main_head.as_str()).filter(|head| !head.is_empty()))
+        .collect();
+    let here = key(top);
+    trees
+        .into_iter()
+        .enumerate()
+        .map(|(ix, tree)| {
+            let (main, current) = (ix == 0, key(&tree.path) == here);
+            let finished = !main && !current && git::worktree_finished(top, &tree, &bases);
+            WorktreeRow {
+                tree,
+                current,
+                finished,
+            }
+        })
+        .collect()
 }
 
 /// `root` relative to `top` with `/` separators, when it is strictly inside

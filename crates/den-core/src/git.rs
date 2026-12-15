@@ -236,18 +236,22 @@ pub fn toplevel(dir: &Path) -> Result<Option<PathBuf>, Error> {
     if !out.ok() {
         return Ok(None);
     }
-    let top = out.stdout.trim();
+    Ok(from_git(dir, out.stdout.trim()))
+}
+
+/// A folder as git names it, run in `dir`, as den names it.
+fn from_git(dir: &Path, text: &str) -> Option<PathBuf> {
     // On a server git names the folder as the server does.
     if let Some((host, _)) = remote::split(dir) {
-        return Ok(Some(remote::join(&host, top)));
+        return Some(remote::join(&host, text));
     }
     // Inside WSL git names a Linux folder.
     if let Some((distro, _)) = wsl::split(dir).filter(|_| cfg!(windows)) {
-        return Ok(wsl::to_windows(Some(&distro), top));
+        return wsl::to_windows(Some(&distro), text);
     }
-    Ok(Some(PathBuf::from(
-        top.replace('/', std::path::MAIN_SEPARATOR_STR),
-    )))
+    Some(PathBuf::from(
+        text.replace('/', std::path::MAIN_SEPARATOR_STR),
+    ))
 }
 
 pub fn status(top: &Path) -> Result<Status, Error> {
@@ -674,6 +678,143 @@ pub fn switch(top: &Path, branch: &BranchRef) -> Result<(), Error> {
 
 pub fn create_branch(top: &Path, name: &str) -> Result<(), Error> {
     check(top, &["switch", "-c", name], None).map(drop)
+}
+
+/// A working tree of the repository, as `git worktree list` gives it: the
+/// main one first, then those added with `git worktree add`, by hand or by
+/// an agent (Claude Code, Codex, Antigravity), wherever their folders are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// The folder as git names it, for git's own commands.
+    pub git_path: String,
+    /// The commit checked out.
+    pub head: String,
+    /// The branch checked out (`main`); `None` on a detached HEAD.
+    pub branch: Option<String>,
+    /// Locked with `git worktree lock`: an agent may be at work in it.
+    pub locked: bool,
+    /// Its folder is gone: `git worktree prune` forgets it.
+    pub prunable: bool,
+}
+
+pub fn worktrees(top: &Path) -> Result<Vec<Worktree>, Error> {
+    let out = check(top, &["worktree", "list", "--porcelain"], None)?;
+    Ok(parse_worktrees(&out.stdout, |text| from_git(top, text)))
+}
+
+/// `git worktree list --porcelain`: records of `key value` lines, one blank
+/// line between them. A bare repository has no working tree: it is left out.
+pub fn parse_worktrees(raw: &str, path: impl Fn(&str) -> Option<PathBuf>) -> Vec<Worktree> {
+    raw.split("\n\n")
+        .filter_map(|record| {
+            let mut tree = Worktree {
+                path: PathBuf::new(),
+                git_path: String::new(),
+                head: String::new(),
+                branch: None,
+                locked: false,
+                prunable: false,
+            };
+            let mut bare = false;
+            for line in record.lines() {
+                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+                match key {
+                    "worktree" => tree.git_path = value.to_string(),
+                    "HEAD" => tree.head = value.to_string(),
+                    "branch" => {
+                        let name = value.strip_prefix("refs/heads/").unwrap_or(value);
+                        tree.branch = Some(name.to_string());
+                    }
+                    "bare" => bare = true,
+                    "locked" => tree.locked = true,
+                    "prunable" => tree.prunable = true,
+                    _ => {}
+                }
+            }
+            if bare || tree.git_path.is_empty() {
+                return None;
+            }
+            tree.path = path(&tree.git_path)?;
+            Some(tree)
+        })
+        .collect()
+}
+
+/// The agent that made the worktree at `path`, told by where it put it:
+/// Claude Code and Gemini CLI inside the repository, the others under their
+/// own folder in the home. `None` for one made anywhere else (by hand, or by
+/// an agent asked to put it there).
+pub fn worktree_agent(path: &Path) -> Option<&'static str> {
+    let path = path.to_string_lossy().replace('\\', "/");
+    [
+        ("/.claude/worktrees/", "Claude"),
+        ("/.codex/worktrees/", "Codex"),
+        ("/.gemini/antigravity/", "Antigravity"),
+        ("/.gemini/worktrees/", "Gemini"),
+        ("/.cursor/worktrees/", "Cursor"),
+        ("/conductor/workspaces/", "Conductor"),
+    ]
+    .into_iter()
+    .find(|(part, _)| path.contains(part))
+    .map(|(_, agent)| agent)
+}
+
+/// Whether worktree `tree` holds nothing still to bring in: its commit is in
+/// one of `bases` (the default branch, the main worktree's commit) and no
+/// tracked file differs. Untracked files do not count: agents leave test
+/// output behind. A locked one is never finished (an agent may have just
+/// started in it), and one whose folder is gone always is.
+pub fn worktree_finished(top: &Path, tree: &Worktree, bases: &[&str]) -> bool {
+    if tree.prunable {
+        return true;
+    }
+    if tree.locked || tree.head.is_empty() {
+        return false;
+    }
+    let merged = bases.iter().any(|base| {
+        run(
+            top,
+            &["merge-base", "--is-ancestor", &tree.head, base],
+            None,
+        )
+        .is_ok_and(|out| out.ok())
+    });
+    merged
+        && run(
+            &tree.path,
+            &["status", "--porcelain", "--untracked-files=no"],
+            None,
+        )
+        .is_ok_and(|out| out.ok() && out.stdout.trim().is_empty())
+}
+
+/// Remove finished worktrees, and their branches where those are merged.
+/// git keeps any with changes, untracked files or a lock, and any branch
+/// not merged (`branch -d`): those are what stay. Then forget the worktrees
+/// whose folders are gone. How many were removed.
+pub fn remove_worktrees(top: &Path, trees: &[Worktree]) -> usize {
+    let mut removed = 0;
+    for tree in trees.iter().filter(|tree| !tree.prunable) {
+        if run(top, &["worktree", "remove", &tree.git_path], None).is_ok_and(|out| out.ok()) {
+            removed += 1;
+            if let Some(branch) = &tree.branch {
+                _ = run(top, &["branch", "-d", branch], None);
+            }
+        }
+    }
+    let gone = trees.iter().filter(|tree| tree.prunable).count();
+    if gone > 0 && run(top, &["worktree", "prune"], None).is_ok_and(|out| out.ok()) {
+        removed += gone;
+        for branch in trees
+            .iter()
+            .filter(|t| t.prunable)
+            .filter_map(|t| t.branch.as_ref())
+        {
+            _ = run(top, &["branch", "-d", branch], None);
+        }
+    }
+    removed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2007,5 +2148,119 @@ mod tests {
             " ! [remote rejected] main -> main (protected branch)\n"
         ));
         assert!(!rejected_as_behind("fatal: Authentication failed\n"));
+    }
+}
+
+#[cfg(test)]
+mod worktree_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{check, parse_worktrees, remove_worktrees, worktree_finished, worktrees};
+
+    #[test]
+    fn parses_worktree_records() {
+        let raw = "worktree /r\nHEAD aaa\nbranch refs/heads/main\n\n\
+                   worktree /r/.claude/worktrees/agent-1\nHEAD bbb\nbranch refs/heads/fix\nlocked claude agent\n\n\
+                   worktree /home/u/.codex/worktrees/1a2b/r\nHEAD ccc\ndetached\n\n\
+                   worktree /gone\nHEAD ddd\nbranch refs/heads/old\nprunable gitdir file points to non-existent location\n\n";
+        let trees = parse_worktrees(raw, |text| Some(PathBuf::from(text)));
+        assert_eq!(trees.len(), 4);
+        assert_eq!(trees[0].branch.as_deref(), Some("main"));
+        assert!(trees[1].locked && !trees[1].prunable);
+        assert_eq!(
+            (trees[2].branch.as_deref(), trees[2].head.as_str()),
+            (None, "ccc")
+        );
+        assert!(trees[3].prunable);
+        assert_eq!(trees[1].path, PathBuf::from("/r/.claude/worktrees/agent-1"));
+        assert_eq!(super::worktree_agent(&trees[1].path), Some("Claude"));
+        assert_eq!(super::worktree_agent(&trees[2].path), Some("Codex"));
+        assert_eq!(
+            super::worktree_agent(Path::new(r"C:\Users\u\.codex\worktrees\1a2b\r")),
+            Some("Codex")
+        );
+        assert_eq!(super::worktree_agent(&trees[0].path), None);
+        // A bare repository has no working tree.
+        assert!(parse_worktrees("worktree /b.git\nbare\n\n", |t| Some(t.into())).is_empty());
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        check(dir, args, None).unwrap();
+    }
+
+    #[test]
+    fn finished_worktrees_are_merged_and_unchanged_and_clean_up() {
+        let root = std::env::temp_dir().join(format!("den-git-worktrees-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&root);
+        let main = root.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        if check(&main, &["init", "-q", "-b", "main"], None).is_err() {
+            return; // no git here
+        }
+        for (key, value) in [
+            ("user.email", "t@example.com"),
+            ("user.name", "Test"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "no-hooks"),
+        ] {
+            git(&main, &["config", key, value]);
+        }
+        std::fs::write(main.join("a.txt"), "a").unwrap();
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "a"]);
+        let add = |name: &str| {
+            let dir = root.join(name);
+            git(
+                &main,
+                &["worktree", "add", "-q", "-b", name, &dir.to_string_lossy()],
+            );
+            dir
+        };
+        let (done, ahead, edited, junk, locked) = (
+            add("done"),
+            add("ahead"),
+            add("edited"),
+            add("junk"),
+            add("locked"),
+        );
+        std::fs::write(ahead.join("b.txt"), "b").unwrap();
+        git(&ahead, &["add", "-A"]);
+        git(&ahead, &["commit", "-q", "-m", "b"]);
+        std::fs::write(edited.join("a.txt"), "changed").unwrap();
+        std::fs::write(junk.join("output.log"), "untracked").unwrap();
+        git(&main, &["worktree", "lock", &locked.to_string_lossy()]);
+        let gone = add("gone");
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        let trees = worktrees(&main).unwrap();
+        assert_eq!(trees.len(), 7);
+        let mut finished: Vec<&str> = trees
+            .iter()
+            .filter(|tree| worktree_finished(&main, tree, &["main"]))
+            .filter_map(|tree| tree.branch.as_deref())
+            .collect();
+        finished.sort();
+        assert_eq!(finished, ["done", "gone", "junk", "main"]);
+
+        // The untracked output keeps "junk": git will not remove it.
+        let to_remove: Vec<_> = trees
+            .into_iter()
+            .skip(1)
+            .filter(|tree| worktree_finished(&main, tree, &["main"]))
+            .collect();
+        assert_eq!(remove_worktrees(&main, &to_remove), 2);
+        let mut left: Vec<String> = worktrees(&main)
+            .unwrap()
+            .into_iter()
+            .filter_map(|tree| tree.branch)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["ahead", "edited", "junk", "locked", "main"]);
+        assert!(!done.exists());
+        // Their merged branches went with them; the others stay.
+        let branches = check(&main, &["branch", "--format=%(refname:short)"], None).unwrap();
+        assert!(!branches.stdout.lines().any(|b| b == "done" || b == "gone"));
+        assert!(branches.stdout.lines().any(|b| b == "ahead"));
+        _ = std::fs::remove_dir_all(&root);
     }
 }
