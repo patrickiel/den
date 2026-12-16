@@ -37,6 +37,9 @@ portable-pty = "0.9.0"
 alacritty_terminal = "0.26.0"
 futures = "0.3"
 regex = "1"
+# Headings a Markdown preview's `#anchor` links scroll to; the parser gpui-kit's
+# TextView uses.
+markdown = "1"
 similar = "2"
 ureq = { version = "2", features = ["json"] }
 sha2 = "0.10"

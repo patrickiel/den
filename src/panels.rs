@@ -1124,6 +1124,13 @@ impl FilePanel {
                                 .scrollable(true)
                                 .selectable(true)
                                 .size_full()
+                                .on_link_click({
+                                    let editor = self.editor.downgrade();
+                                    let markdown = markdown.downgrade();
+                                    move |url, click, _, cx| {
+                                        follow_link(url, click, &editor, &markdown, cx)
+                                    }
+                                })
                                 .image_source({
                                     let pictures = self.pictures.clone();
                                     move |url| {
@@ -1908,6 +1915,139 @@ impl Pictures {
         }
         any
     }
+}
+
+/// A link clicked in a Markdown preview: `#anchor` scrolls to the heading it
+/// names, any other opens as the preview would open it.
+fn follow_link(
+    url: &SharedString,
+    click: &ClickEvent,
+    editor: &WeakEntity<EditorState>,
+    markdown: &WeakEntity<TextViewState>,
+    cx: &mut App,
+) {
+    if let Some(fragment) = url.strip_prefix('#') {
+        let (Some(editor), Some(markdown)) = (editor.upgrade(), markdown.upgrade()) else {
+            return;
+        };
+        let source = editor.read(cx).value();
+        let rendered = markdown.read(cx).rendered_text();
+        if let Some(offset) = heading_offset(&source, rendered.as_str(), fragment) {
+            markdown.update(cx, |markdown, cx| {
+                _ = markdown.reveal_range(offset..offset, cx)
+            });
+        }
+        return;
+    }
+    let open = match click {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    };
+    if open {
+        cx.open_url(url);
+    }
+}
+
+/// Where in `rendered`, the text a Markdown preview of `source` shows, the
+/// heading sits that `fragment` names, as GitHub names headings
+/// (`## Two words` is `#two-words`, a second one `#two-words-1`).
+fn heading_offset(source: &str, rendered: &str, fragment: &str) -> Option<usize> {
+    let fragment = percent_decode(fragment).to_lowercase();
+    let mut options = markdown::ParseOptions::gfm();
+    // As the preview reads it: a front matter's closing `---` makes no heading.
+    options.constructs.frontmatter = true;
+    let root = markdown::to_mdast(source, &options).ok()?;
+    let mut headings = Vec::new();
+    collect_headings(&root, &mut headings);
+
+    let mut slugs: HashMap<String, usize> = HashMap::new();
+    let mut target = None;
+    for (ix, text) in headings.iter().enumerate() {
+        let base = slug(text);
+        let seen = slugs.entry(base.clone()).or_default();
+        let name = match *seen {
+            0 => base,
+            n => format!("{base}-{n}"),
+        };
+        *seen += 1;
+        if name == fragment {
+            target = Some(ix);
+            break;
+        }
+    }
+    // Failing a slug, the heading's own words.
+    let target = target.or_else(|| {
+        headings
+            .iter()
+            .position(|text| text.to_lowercase() == fragment)
+    })?;
+    let text = &headings[target];
+    // A heading renders as a line of its own; table cells and list items
+    // around it share theirs. Headings with the same words before it come
+    // before it there too.
+    let nth = headings[..target].iter().filter(|t| *t == text).count();
+    let mut offset = 0;
+    rendered
+        .split_inclusive('\n')
+        .filter_map(|line| {
+            let start = offset;
+            offset += line.len();
+            (line.trim() == text).then_some(start)
+        })
+        .nth(nth)
+}
+
+/// The words of every heading under `node`, in order.
+fn collect_headings(node: &markdown::mdast::Node, headings: &mut Vec<String>) {
+    if let markdown::mdast::Node::Heading(_) = node {
+        headings.push(node.to_string().trim().to_owned());
+    } else if let Some(children) = node.children() {
+        for child in children {
+            collect_headings(child, headings);
+        }
+    }
+}
+
+/// A heading's anchor, as GitHub makes it: lower case, its spaces dashes,
+/// punctuation other than `-` and `_` dropped.
+fn slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            '-' | '_' => Some(c),
+            c if c.is_alphanumeric() => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `text` with its `%XX` escapes decoded, as a link's fragment may carry them.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut ix = 0;
+    while ix < bytes.len() {
+        let hex = bytes
+            .get(ix + 1..ix + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[ix], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                ix += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                ix += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A picture centred in the pane, at most its size.
@@ -3925,4 +4065,37 @@ fn preset_section(title: &'static str, description: &'static str, list: Div, cx:
                 .child(description),
         )
         .child(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{heading_offset, slug};
+
+    #[test]
+    fn slugs_follow_github() {
+        assert_eq!(
+            slug("Shared plugintest scenarios"),
+            "shared-plugintest-scenarios"
+        );
+        assert_eq!(
+            slug("TopBar.cpp split, Look owns the colours"),
+            "topbarcpp-split-look-owns-the-colours"
+        );
+        assert_eq!(slug("DKCircuit: dense solvers"), "dkcircuit-dense-solvers");
+        assert_eq!(
+            slug("Model and engine into core/dsp"),
+            "model-and-engine-into-coredsp"
+        );
+    }
+
+    #[test]
+    fn anchors_find_their_heading_and_not_the_table_naming_it() {
+        let source = "# Plan\n\n| # | Refactor |\n|---|---|\n| 1 | [One `two`](#one-two) |\n\n## One `two`\n\nBody.\n\n## Again\n\n## Again\n";
+        let rendered = "Plan\n1 One two\nOne two\nBody.\nAgain\nAgain\n";
+        assert_eq!(heading_offset(source, rendered, "one-two"), Some(15));
+        assert_eq!(heading_offset(source, rendered, "again"), Some(29));
+        assert_eq!(heading_offset(source, rendered, "again-1"), Some(35));
+        assert_eq!(heading_offset(source, rendered, "One%20two"), Some(15));
+        assert_eq!(heading_offset(source, rendered, "missing"), None);
+    }
 }

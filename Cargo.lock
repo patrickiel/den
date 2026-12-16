@@ -1488,6 +1488,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "libloading",
+ "markdown",
  "minisign-verify",
  "pdfium-render",
  "portable-pty",
