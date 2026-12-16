@@ -1477,6 +1477,7 @@ version = "0.48.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64 0.22.1",
  "cpal",
  "den-core",
  "den-extension",

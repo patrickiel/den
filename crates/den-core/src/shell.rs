@@ -61,9 +61,13 @@ unalias claude 2>/dev/null
 if [[ -n "$DEN_CLAUDE_HOOKS" ]]; then
   claude() { command claude --settings "$DEN_CLAUDE_HOOKS" "$@" }
 fi
+# It is told which terminal it is in: it shows pictures only in terminals it
+# knows by name.
 unalias codex 2>/dev/null
 if [[ -n "$DEN_CODEX_NOTIFY" ]]; then
-  codex() { command codex -c tui.notifications=true -c tui.notification_method=osc9 -c "notify=$DEN_CODEX_NOTIFY" "$@" }
+  codex() { TERM_PROGRAM="${DEN_CODEX_TERM_PROGRAM:-$TERM_PROGRAM}" command codex -c tui.notifications=true -c tui.notification_method=osc9 -c "notify=$DEN_CODEX_NOTIFY" "$@" }
+elif [[ -n "$DEN_CODEX_TERM_PROGRAM" ]]; then
+  codex() { TERM_PROGRAM="$DEN_CODEX_TERM_PROGRAM" command codex "$@" }
 fi
 
 # Nested shells get your own files (zsh reads your .zlogin from there next).
@@ -98,9 +102,13 @@ unalias claude 2>/dev/null
 if [ -n "$DEN_CLAUDE_HOOKS" ]; then
   claude() { command claude --settings "$DEN_CLAUDE_HOOKS" "$@"; }
 fi
+# It is told which terminal it is in: it shows pictures only in terminals it
+# knows by name.
 unalias codex 2>/dev/null
 if [ -n "$DEN_CODEX_NOTIFY" ]; then
-  codex() { command codex -c tui.notifications=true -c tui.notification_method=osc9 -c "notify=$DEN_CODEX_NOTIFY" "$@"; }
+  codex() { TERM_PROGRAM="${DEN_CODEX_TERM_PROGRAM:-$TERM_PROGRAM}" command codex -c tui.notifications=true -c tui.notification_method=osc9 -c "notify=$DEN_CODEX_NOTIFY" "$@"; }
+elif [ -n "$DEN_CODEX_TERM_PROGRAM" ]; then
+  codex() { TERM_PROGRAM="$DEN_CODEX_TERM_PROGRAM" command codex "$@"; }
 fi
 
 # The tab's first command: a preset, or a session coming back.
@@ -158,6 +166,12 @@ pub fn configure(cmd: &mut CommandBuilder, shell: &str, pane: u64, command: Opti
     if let Some(notify) = agent::codex_notify(pane) {
         cmd.env("DEN_CODEX_NOTIFY", notify);
     }
+    // Codex shows pictures (Kitty graphics, which den draws) only in the
+    // terminals it knows by name; of those, WezTerm asks least else of den.
+    // Not through a Windows console, which may not pass them on.
+    if cfg!(not(windows)) {
+        cmd.env("DEN_CODEX_TERM_PROGRAM", "WezTerm");
+    }
     if let Some(command) = command {
         cmd.env("DEN_INIT_COMMAND", agent::inject(pane, command, true));
     }
@@ -211,6 +225,8 @@ pub fn configure_wsl(cmd: &mut CommandBuilder, pane: u64, command: Option<&str>)
         "DEN_INIT_COMMAND",
         "TERM",
         "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
     ];
     cmd.env("WSLENV", crate::wsl::wslenv(&names));
 }

@@ -13,8 +13,9 @@ use alacritty_terminal::{
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
+use std::{collections::HashMap, sync::Arc};
 
-use super::{TerminalPanel, colors::Palette, glyphs};
+use super::{TerminalPanel, colors::Palette, glyphs, graphics};
 use crate::settings::Settings;
 
 pub struct TerminalElement {
@@ -39,6 +40,10 @@ pub struct Plan {
     cursor: Option<PaintQuad>,
     cursor_text: Option<(Point<Pixels>, ShapedLine)>,
     underlines: Vec<(Bounds<Pixels>, Hsla)>,
+    /// Pictures (`graphics`), by z-index: under the cell backgrounds, under
+    /// the text, over it; clipped to the grid.
+    pictures: [Vec<(Bounds<Pixels>, Arc<RenderImage>)>; 3],
+    grid: Bounds<Pixels>,
     line_height: Pixels,
 }
 
@@ -176,6 +181,8 @@ impl TerminalPanel {
         };
         let mut selection_rects = Vec::new();
         let mut segments: Vec<Segment> = Vec::new();
+        // The pictures with cells on the screen: where each starts.
+        let mut pictures: HashMap<u64, (i32, i32)> = HashMap::new();
         // The cell under the cursor: its character, style, width, and
         // whether it is drawn as a shape rather than text.
         let mut cursor_cell: Option<(char, Style, usize, bool)> = None;
@@ -197,6 +204,11 @@ impl TerminalPanel {
                 continue;
             }
             let (row, col) = (row as usize, item.point.column.0);
+            if let Some((key, dx, dy)) = graphics::tag_of(item.cell) {
+                pictures
+                    .entry(key)
+                    .or_insert((row as i32 - dy as i32, col as i32 - dx as i32));
+            }
             let flags = item.cell.flags;
             let mut fg = hsla(&mut last_fg, item.cell.fg, true);
             let mut bg = hsla(&mut last_bg, item.cell.bg, false);
@@ -283,6 +295,34 @@ impl TerminalPanel {
             }
         }
         plan.selection = selection_rects;
+        plan.grid = Bounds::new(
+            origin,
+            size(
+                cell.width * self.columns as f32,
+                cell.height * self.lines as f32,
+            ),
+        );
+        let mut placed: Vec<_> = pictures
+            .into_iter()
+            .filter_map(|(key, at)| Some((self.graphics.placement(key)?, at)))
+            .collect();
+        placed.sort_by_key(|(p, _)| p.z);
+        for (p, (row, col)) in placed {
+            let corner = point(
+                origin.x + cell.width * col as f32 + px(p.offset.0 as f32),
+                origin.y + cell.height * row as f32 + px(p.offset.1 as f32),
+            );
+            let bounds = Bounds::new(
+                corner,
+                size(cell.width * p.cols as f32, cell.height * p.rows as f32),
+            );
+            let layer = match p.z {
+                z if z < -1_073_741_824 => 0,
+                z if z < 0 => 1,
+                _ => 2,
+            };
+            plan.pictures[layer].push((bounds, p.render.clone()));
+        }
 
         let shape = |text: String, style: &Style, color: Hsla, window: &mut Window| {
             let mut font = base.clone();
@@ -448,18 +488,28 @@ impl Element for TerminalElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+        let grid = plan.grid;
+        let pictures = |layer: Vec<(Bounds<Pixels>, Arc<RenderImage>)>, window: &mut Window| {
+            for (bounds, image) in layer {
+                _ = window.paint_image(grid, bounds, Corners::default(), image, 0, false);
+            }
+        };
+        let [under_all, under_text, over_text] = std::mem::take(&mut plan.pictures);
+        pictures(under_all, window);
         for (bounds, color) in plan.backgrounds.drain(..) {
             window.paint_quad(fill(bounds, color));
         }
         for (bounds, color) in plan.selection.drain(..) {
             window.paint_quad(fill(bounds, color));
         }
+        pictures(under_text, window);
         for (bounds, color) in plan.shapes.drain(..) {
             window.paint_quad(fill(bounds, color));
         }
         for (origin, line) in plan.text.drain(..) {
             _ = line.paint(origin, plan.line_height, TextAlign::Left, None, window, cx);
         }
+        pictures(over_text, window);
         if let Some(cursor) = plan.cursor.take() {
             window.paint_quad(cursor);
         }

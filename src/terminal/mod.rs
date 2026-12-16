@@ -11,6 +11,7 @@
 pub mod colors;
 mod element;
 mod glyphs;
+mod graphics;
 mod keys;
 mod links;
 
@@ -437,6 +438,10 @@ pub struct TerminalPanel {
     app_button: Option<MouseButton>,
     app_mouse_at: Option<(usize, usize)>,
     osc: osc::OscScanner,
+    /// The pictures programs show (the Kitty graphics protocol).
+    graphics: graphics::Graphics,
+    /// The size in pixels the pty was last given.
+    pty_pixels: (u16, u16),
     /// Names this terminal to the agent hooks.
     hook_id: u64,
     /// The program it was started with still runs (until the shell's prompt
@@ -549,6 +554,8 @@ impl TerminalPanel {
             app_button: None,
             app_mouse_at: None,
             osc: osc::OscScanner::default(),
+            graphics: graphics::Graphics::default(),
+            pty_pixels: (0, 0),
             hook_id: NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             last_alert: None,
             claude_session: None,
@@ -578,6 +585,13 @@ impl TerminalPanel {
             this.error = Some(format!("Could not start the shell: {err}").into());
         }
         this.watch_focus(window, cx);
+        // The pictures shown leave the GPU with the tab.
+        cx.on_release(|this, cx| {
+            for image in this.graphics.clear() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         this
     }
 
@@ -660,6 +674,9 @@ impl TerminalPanel {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // Programs that know den can show pictures (`graphics`).
+        cmd.env("TERM_PROGRAM", "den");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         // A den started from a Claude Code session must not hand that session's
         // markers on: Claude Code in a tab would take itself for a child session.
         for (key, _) in std::env::vars_os() {
@@ -827,6 +844,10 @@ impl TerminalPanel {
                 self.parser = Processor::new();
                 self.osc = osc::OscScanner::default();
                 self.parser.advance(&mut self.term, b"\x1bc");
+                for image in self.graphics.clear() {
+                    cx.drop_image(image, None);
+                }
+                self.graphics.splitter = graphics::Splitter::default();
                 (self.columns, self.lines) = (cols as usize, rows as usize);
                 let (columns, lines) = (self.columns, self.lines);
                 self.term.resize(GridSize { columns, lines });
@@ -956,7 +977,7 @@ impl TerminalPanel {
                 (!message.trim().eq_ignore_ascii_case("agent turn complete")).then_some(message);
             self.alert(kind, message, cx);
         }
-        self.parser.advance(&mut self.term, bytes);
+        self.advance(bytes, cx);
         let events: Vec<TermEvent> = self
             .events
             .0
@@ -1008,6 +1029,46 @@ impl TerminalPanel {
             }
         }
         cx.notify();
+    }
+
+    /// Parse output, running the graphics commands in it where they stand:
+    /// a picture goes where the cursor is when its command comes. Answers go
+    /// with the parser's, in order.
+    fn advance(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let env = graphics::Env {
+            cell: (self.cell.width.as_f32(), self.cell.height.as_f32()),
+            files: match (&self.served, &self.wsl) {
+                (Some(_), _) => graphics::Files::None,
+                (None, Some(distro)) => graphics::Files::Wsl(distro.clone()),
+                (None, None) => graphics::Files::Local,
+            },
+        };
+        let cell = (
+            self.cell.width.as_f32() as u16,
+            self.cell.height.as_f32() as u16,
+        );
+        let mut splitter = std::mem::take(&mut self.graphics.splitter);
+        let mut dropped = Vec::new();
+        splitter.split(bytes, &mut |piece| match piece {
+            graphics::Piece::Text(text) => self.parser.advance(&mut self.term, text),
+            graphics::Piece::Graphics(body) => {
+                let out = self
+                    .graphics
+                    .run(body, &mut self.term, &mut self.parser, &env);
+                if let Some(reply) = out.reply {
+                    self.events.send_event(TermEvent::PtyWrite(reply));
+                }
+                dropped.extend(out.dropped);
+            }
+            graphics::Piece::CellSize => self.events.send_event(TermEvent::PtyWrite(format!(
+                "\x1b[6;{};{}t",
+                cell.1, cell.0
+            ))),
+        });
+        self.graphics.splitter = splitter;
+        for image in dropped {
+            cx.drop_image(image, None);
+        }
     }
 
     /// Tell the workspace the program wants the user, at most once in two seconds.
@@ -1352,7 +1413,10 @@ impl TerminalPanel {
         let offset = self.term.grid().display_offset() as i32;
         let line = &self.term.grid()[Line(row as i32 - offset)];
         let columns = self.columns.min(line.len());
-        let link = line[Column(col)].hyperlink()?;
+        // (A picture's cells carry it in their hyperlink: not a link.)
+        let link = line[Column(col)]
+            .hyperlink()
+            .filter(|link| !graphics::is_tag(link.uri()))?;
         let same = |c: usize| line[Column(c)].hyperlink().as_ref() == Some(&link);
         let mut start = col;
         while start > 0 && same(start - 1) {
@@ -1430,24 +1494,32 @@ impl TerminalPanel {
         let lines = ((bounds.size.height - PADDING) / self.cell.height)
             .floor()
             .max(1.) as usize;
-        if (columns, lines) != (self.columns, self.lines) {
+        // The size in pixels too: programs that show pictures size them by it.
+        let pixels = (
+            (columns as f32 * self.cell.width.as_f32()) as u16,
+            (lines as f32 * self.cell.height.as_f32()) as u16,
+        );
+        let resized = (columns, lines) != (self.columns, self.lines);
+        if resized {
             self.columns = columns;
             self.lines = lines;
             self.term.resize(GridSize { columns, lines });
             self.forget_links();
-            match &self.pty {
-                Some(Pty::Local { master, .. }) => {
-                    _ = master.resize(PtySize {
-                        rows: lines as u16,
-                        cols: columns as u16,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
-                }
-                Some(Pty::Remote(session)) => session.resize(columns as u16, lines as u16),
-                None => {}
+            if let Some(Pty::Remote(session)) = &self.pty {
+                session.resize(columns as u16, lines as u16);
             }
             cx.notify();
+        }
+        if (resized || self.pty_pixels != pixels)
+            && let Some(Pty::Local { master, .. }) = &self.pty
+        {
+            self.pty_pixels = pixels;
+            _ = master.resize(PtySize {
+                rows: lines as u16,
+                cols: columns as u16,
+                pixel_width: pixels.0,
+                pixel_height: pixels.1,
+            });
         }
         if let Some((text, held)) = self.restore.take() {
             self.parser.advance(&mut self.term, text.as_bytes());

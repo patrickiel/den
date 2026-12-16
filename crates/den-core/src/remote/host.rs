@@ -176,6 +176,8 @@ pub fn command_line(
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    // The den showing it draws the pictures programs send (Kitty graphics).
+    cmd.env("TERM_PROGRAM", "den");
     let argv = cmd
         .get_argv()
         .iter()

@@ -55,7 +55,9 @@ symphonia = { version = "0.6.1", default-features = false, features = ["all-code
 symphonia-adapter-libopus = "0.3.0"
 cpal = "0.18.2"
 # The version gpui builds; its frames carry a PDF's drawn pages.
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Pictures programs send the terminal (`terminal/graphics.rs`) come base64 encoded.
+base64 = "0.22"
 den-core = { path = "crates/den-core" }
 # Unpacks the den-server a release carries (`build.rs`, `remote.rs`).
 flate2 = "1"
