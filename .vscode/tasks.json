@@ -2,6 +2,14 @@
   "version": "2.0.0",
   "tasks": [
     {
+      "label": "$(play) Run",
+      "type": "shell",
+      "command": "cargo run",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": ["$rustc"],
+      "icon": { "id": "play", "color": "terminal.ansiGreen" }
+    },
+    {
       "label": "$(github) Repo",
       "type": "shell",
       "command": "xdg-open 'https://github.com/patrickiel/den'",
