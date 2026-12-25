@@ -46,7 +46,7 @@ use crate::{
     backend::{
         agent,
         remote::{self, term},
-        wsl,
+        scope, wsl,
     },
     pane::{AlertKind, Pane, PaneEvent},
     settings::Settings,
@@ -56,6 +56,13 @@ use links::Link;
 
 pub const TERMINAL: &str = "Terminal";
 const CONTEXT: &str = "Terminal";
+/// Said of a terminal whose shell was killed. Nothing tells den why; of the
+/// reasons there are, memory is the one that comes by itself.
+const KILLED: &str = "Killed by the system, which does this to free memory when it runs out";
+/// The same under its notification's title ("… was killed").
+const KILLED_NOTE: &str = "The system does this to free memory when it runs out.";
+/// Under "… had a program killed": the kernel counts those, so this is known.
+const PROGRAM_KILLED_NOTE: &str = "The computer ran out of memory.";
 /// Space between the panel's edge and the grid.
 const PADDING: Pixels = px(4.);
 
@@ -414,6 +421,12 @@ pub struct TerminalPanel {
     error: Option<SharedString>,
     title: Option<SharedString>,
     exited: bool,
+    /// It was killed outright rather than left: what the system does to a
+    /// terminal to free memory.
+    killed: bool,
+    /// The programs the kernel had killed for memory in this terminal when
+    /// its prompt last came back (`scope::memory_kills`).
+    memory_kills: u64,
     columns: usize,
     lines: usize,
     cell: Size<Pixels>,
@@ -541,6 +554,8 @@ impl TerminalPanel {
             error: None,
             title: None,
             exited: false,
+            killed: false,
+            memory_kills: 0,
             columns,
             lines,
             cell: size(px(8.), px(17.)),
@@ -685,6 +700,12 @@ impl TerminalPanel {
                 cmd.env_remove(key.as_ref());
             }
         }
+        // A group of its own where the system has them: out of memory, it
+        // ends this terminal, not den and every other one (`scope`).
+        if self.wsl.is_none() {
+            let what = format!("den terminal in {}", self.cwd.display());
+            cmd.get_argv_mut().splice(0..0, scope::prefix(&what));
+        }
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
@@ -719,6 +740,30 @@ impl TerminalPanel {
                 this.exited = true;
                 cx.notify();
             });
+            // How the shell ended, known a moment after its output ends.
+            for _ in 0..20 {
+                let Ok(status) = this.update(cx, |this, _| match &mut this.pty {
+                    Some(Pty::Local { child, .. }) => child.try_wait().ok(),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                match status {
+                    Some(Some(status)) => {
+                        scope::sweep_later();
+                        if scope::killed(status.signal()) {
+                            _ = this.update(cx, |this, cx| this.was_killed(cx));
+                        }
+                        return;
+                    }
+                    Some(None) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                    }
+                    None => return,
+                }
+            }
         }));
         self.pty = Some(Pty::Local {
             master: pair.master,
@@ -726,6 +771,35 @@ impl TerminalPanel {
             child,
         });
         Ok(())
+    }
+
+    /// The shell was killed, not left: said in the tab, and to a user who
+    /// is looking elsewhere.
+    fn was_killed(&mut self, cx: &mut Context<Self>) {
+        self.killed = true;
+        self.last_alert = None;
+        self.alert(AlertKind::Killed, Some(KILLED_NOTE.into()), cx);
+        cx.notify();
+    }
+
+    /// The prompt is back: said if the kernel killed for memory what ran
+    /// before it (the shell only prints "Killed", which nobody looking
+    /// elsewhere reads).
+    fn check_memory_kills(&mut self, cx: &mut Context<Self>) {
+        let Some(Pty::Local { child, .. }) = &self.pty else {
+            return;
+        };
+        let Some(kills) = child.process_id().and_then(scope::memory_kills) else {
+            return;
+        };
+        if kills > std::mem::replace(&mut self.memory_kills, kills) {
+            self.last_alert = None;
+            self.alert(
+                AlertKind::ProgramKilled,
+                Some(PROGRAM_KILLED_NOTE.into()),
+                cx,
+            );
+        }
     }
 
     /// Attach to this tab's terminal on its server, starting it there when
@@ -944,6 +1018,7 @@ impl TerminalPanel {
         }
         if let Some(cwd) = cwd {
             self.cwd = cwd;
+            self.check_memory_kills(cx);
             // The shell's prompt is back: whatever program or Claude Code ran
             // has ended.
             let had_claude = self.claude_session.take().is_some();
@@ -1581,6 +1656,7 @@ impl Drop for TerminalPanel {
         // (One on a server runs on: den only lets go of it.)
         if let Some(Pty::Local { child, .. }) = &mut self.pty {
             _ = child.kill();
+            scope::sweep_later();
         }
         agent::forget(self.hook_id);
     }
@@ -1872,7 +1948,11 @@ impl Render for TerminalPanel {
                         .p_2()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("[process exited]"),
+                        .child(if self.killed {
+                            format!("[{KILLED}]")
+                        } else {
+                            "[process exited]".into()
+                        }),
                 )
             })
     }

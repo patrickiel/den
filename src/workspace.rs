@@ -991,6 +991,8 @@ impl Workspace {
                 AlertKind::Done => "finished",
                 AlertKind::Input => "needs input",
                 AlertKind::Attention => "needs attention",
+                AlertKind::Killed => "was killed",
+                AlertKind::ProgramKilled => "had a program killed",
             };
             let title = self
                 .pane_as::<TerminalPanel>(pane)

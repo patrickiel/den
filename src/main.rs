@@ -599,6 +599,8 @@ fn main() {
     if windows.is_empty() {
         return;
     }
+    // Asked now, known by the time the first terminal starts.
+    den_core::scope::warm();
 
     gpui_kit::application()
         .with_assets(assets::Assets)

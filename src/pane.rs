@@ -54,6 +54,10 @@ pub enum AlertKind {
     Input,
     /// A bell or a notification sequence.
     Attention,
+    /// The system killed it, shell and all.
+    Killed,
+    /// The system killed a program in it for memory; its shell runs on.
+    ProgramKilled,
 }
 
 pub trait Pane: Render + Focusable + EventEmitter<PaneEvent> {

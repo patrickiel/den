@@ -18,7 +18,7 @@ use std::{
 
 use super::{
     http::{CANCELLED, Cancel, Progress, download, part_path},
-    process,
+    process, scope,
 };
 
 const SERVER_EXE: &str = if cfg!(windows) {
@@ -453,7 +453,8 @@ fn spawn(key: &ServerKey, gpu: bool) -> Result<Server, String> {
     let log = ai_dir().join("server.log");
     let _ = std::fs::create_dir_all(ai_dir());
     let log_file = File::create(&log).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(&exe);
+    // The model's memory is its own group's, not den's (`scope`).
+    let mut cmd = scope::command(&exe, "den AI model");
     cmd.current_dir(&runtime)
         .arg("-m")
         .arg(&key.model)

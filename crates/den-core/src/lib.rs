@@ -12,6 +12,7 @@ pub mod login_path;
 pub mod osc;
 pub mod process;
 pub mod remote;
+pub mod scope;
 pub mod search;
 pub mod shell;
 pub mod watch;

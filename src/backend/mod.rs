@@ -13,7 +13,7 @@ pub mod format;
 pub mod http;
 pub mod pdf;
 
-pub use den_core::{agent, fs, git, process, remote, search, watch, wsl};
+pub use den_core::{agent, fs, git, process, remote, scope, search, watch, wsl};
 
 use std::path::{Path, PathBuf};
 
