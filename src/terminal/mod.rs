@@ -450,6 +450,10 @@ pub struct TerminalPanel {
     /// nothing.
     app_button: Option<MouseButton>,
     app_mouse_at: Option<(usize, usize)>,
+    /// The screen cell the pointer was last over, and the keys held then:
+    /// they decide how it looks.
+    pointer: (usize, usize),
+    pointer_modifiers: Modifiers,
     osc: osc::OscScanner,
     /// The pictures programs show (the Kitty graphics protocol).
     graphics: graphics::Graphics,
@@ -568,6 +572,8 @@ impl TerminalPanel {
             drag_at: None,
             app_button: None,
             app_mouse_at: None,
+            pointer: (0, 0),
+            pointer_modifiers: Modifiers::default(),
             osc: osc::OscScanner::default(),
             graphics: graphics::Graphics::default(),
             pty_pixels: (0, 0),
@@ -1339,6 +1345,28 @@ impl TerminalPanel {
         !modifiers.shift && self.term.mode().intersects(TermMode::MOUSE_MODE)
     }
 
+    /// How the pointer looks: a beam where a drag selects text, an arrow where
+    /// the program has the mouse, and a hand over what a click opens. Such a
+    /// program's pictures count as that: Claude Code's open when clicked, and
+    /// it asks for a hand only in terminals it knows by name.
+    fn cursor_style(&self) -> CursorStyle {
+        if self.hover_link.is_some() {
+            return CursorStyle::PointingHand;
+        }
+        if !self.app_has_mouse(&self.pointer_modifiers) {
+            return CursorStyle::IBeam;
+        }
+        let (row, col) = self.pointer;
+        if row < self.lines && col < self.columns {
+            let offset = self.term.grid().display_offset() as i32;
+            let cell = &self.term.grid()[Line(row as i32 - offset)][Column(col)];
+            if cell.c == graphics::PLACEHOLDER {
+                return CursorStyle::PointingHand;
+            }
+        }
+        CursorStyle::Arrow
+    }
+
     /// Tell the program of a mouse event at a screen cell.
     fn report_mouse(&mut self, code: u8, pressed: bool, row: usize, col: usize) {
         if let Some(report) = mouse_report(*self.term.mode(), code, pressed, row, col) {
@@ -1430,6 +1458,13 @@ impl TerminalPanel {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let looked = self.cursor_style();
+        let (_, _, row, col) = self.cell_at(event.position);
+        self.pointer = (row, col);
+        self.pointer_modifiers = event.modifiers;
+        if self.cursor_style() != looked {
+            cx.notify();
+        }
         if !event.modifiers.shift {
             self.app_mouse_move(event);
         }
@@ -1846,7 +1881,6 @@ impl Render for TerminalPanel {
         self.watch_focus(window, cx);
         let focused = self.focus_handle.is_focused(window);
         let theme = cx.theme();
-        let link_cursor = self.hover_link.is_some();
 
         v_flex()
             .id("terminal")
@@ -1857,11 +1891,7 @@ impl Render for TerminalPanel {
             .overflow_hidden()
             .bg(colors::palette().background.unwrap_or(theme.background))
             .text_color(theme.foreground)
-            .cursor(if link_cursor {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::IBeam
-            })
+            .cursor(self.cursor_style())
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(
                 cx.listener(|this, action: &SendText, _, cx| this.input(action.0.as_bytes(), cx)),
