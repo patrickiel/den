@@ -8,7 +8,12 @@
 //! than a workspace's: closing it (asking about every tab's unsaved files),
 //! which tab has the keyboard, and the window's title.
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -53,6 +58,14 @@ const MENU_WINDOW_MARGIN: f32 = 84.;
 const MENU_ROW_HEIGHT: f32 = 26.;
 /// The last rows of the menu, kept in view under the ones that scroll.
 const MENU_FOOTER_ROWS: usize = 3;
+/// How far the wheel turns over the tabs to bring the next one to the front:
+/// a notch, in the lines gpui counts for it (macOS counts one, and more the
+/// faster it turns).
+const LINES_PER_TAB: f32 = if cfg!(target_os = "macos") { 1. } else { 3. };
+/// The same for a touchpad, in pixels.
+const PIXELS_PER_TAB: f32 = 100.;
+/// A turn of the wheel that stopped short of a tab is forgotten after this.
+const WHEEL_PAUSE: Duration = Duration::from_millis(500);
 /// The key context of the menu.
 const MENU_CONTEXT: &str = "WorkspacesMenu";
 
@@ -77,9 +90,42 @@ pub struct Frame {
     overflowed: Vec<usize>,
     /// The menu at the end of the tabs.
     tabs_menu: Entity<TabsMenu>,
+    /// The wheel over the tabs, on its way to the next one.
+    wheel: Wheel,
     /// The window's title as last set.
     title: String,
     _subscriptions: Vec<Subscription>,
+}
+
+/// How far the wheel has turned towards the next tab, in tabs: touchpads and
+/// fine-grained wheels send many small turns for one notch.
+#[derive(Default)]
+struct Wheel {
+    turned: f32,
+    last: Option<Instant>,
+}
+
+impl Wheel {
+    /// The wheel turned `by` tabs (up is positive): the tab to go to from the
+    /// one in front, 1 for the next and -1 for the previous, once it has
+    /// turned far enough. One at a time, however fast it turns.
+    fn turn(&mut self, by: f32, now: Instant) -> Option<isize> {
+        let paused = self
+            .last
+            .is_none_or(|last| now.duration_since(last) > WHEEL_PAUSE);
+        if paused || self.turned * by < 0. {
+            self.turned = 0.;
+        }
+        self.last = Some(now);
+        self.turned += by;
+        // A little under a whole one, for what adding fractions loses.
+        if self.turned.abs() < 0.99 {
+            return None;
+        }
+        let up = self.turned > 0.;
+        self.turned = 0.;
+        Some(if up { -1 } else { 1 })
+    }
 }
 
 /// A workspace tab being dragged along the strip.
@@ -245,6 +291,7 @@ impl Frame {
             label_widths: RefCell::default(),
             overflowed: Vec::new(),
             tabs_menu,
+            wheel: Wheel::default(),
             title: String::new(),
             _subscriptions,
         };
@@ -356,6 +403,29 @@ impl Frame {
         }
         let ix = (self.active as isize + by).rem_euclid(len) as usize;
         self.activate(ix, window, cx);
+    }
+
+    /// The wheel over the tabs goes through them, those in the menu too: down
+    /// (or right) to the next, up (or left) to the previous. Unlike the keys
+    /// it stops at the ends, where a long swipe would go round and round.
+    fn on_wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu would stay open without the keyboard.
+        if self.tabs_menu.read(cx).open {
+            return;
+        }
+        let (x, y) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x / LINES_PER_TAB, delta.y / LINES_PER_TAB),
+            ScrollDelta::Pixels(delta) => (
+                delta.x.as_f32() / PIXELS_PER_TAB,
+                delta.y.as_f32() / PIXELS_PER_TAB,
+            ),
+        };
+        let by = if x.abs() > y.abs() { x } else { y };
+        if let Some(step) = self.wheel.turn(by, Instant::now())
+            && let Some(ix) = self.active.checked_add_signed(step)
+        {
+            self.activate(ix, window, cx);
+        }
     }
 
     /// Bring the tab at `n` (counted from 1) to the front.
@@ -612,13 +682,18 @@ impl Frame {
                 close_button: close_buttons,
             })
             .collect();
-        TabRow {
-            frame,
-            tabs,
-            widths,
-            build: true,
-        }
-        .into_any_element()
+        // The wheel works in all of the room, not only on the tabs: they move
+        // under the mouse as the one in front changes.
+        div()
+            .size_full()
+            .on_scroll_wheel(cx.listener(Self::on_wheel))
+            .child(TabRow {
+                frame,
+                tabs,
+                widths,
+                build: true,
+            })
+            .into_any_element()
     }
 
     /// The row of the tabs that fit `available`, and the menu button.
@@ -1697,9 +1772,12 @@ pub fn target_window(cx: &mut App) -> Option<AnyWindowHandle> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
-    use super::{MenuRow, only_folder, step};
+    use super::{MenuRow, WHEEL_PAUSE, Wheel, only_folder, step};
 
     /// A heading, two rows, a heading, a row: the shape of the menu.
     const ROWS: [bool; 5] = [false, true, true, false, true];
@@ -1744,5 +1822,39 @@ mod tests {
     fn arrows_find_nothing_in_an_empty_menu() {
         assert_eq!(step(&[], None, true), None);
         assert_eq!(step(&[false], None, false), None);
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_a_tab() {
+        let (mut wheel, now) = (Wheel::default(), Instant::now());
+        assert_eq!(wheel.turn(-1., now), Some(1));
+        assert_eq!(wheel.turn(-1., now), Some(1));
+        assert_eq!(wheel.turn(1., now), Some(-1));
+        // Fast: still one, and nothing of it left for the next.
+        assert_eq!(wheel.turn(-2.6, now), Some(1));
+        assert_eq!(wheel.turn(-0.5, now), None);
+    }
+
+    #[test]
+    fn small_turns_of_the_wheel_add_up_to_a_tab() {
+        let (mut wheel, now) = (Wheel::default(), Instant::now());
+        for _ in 0..2 {
+            for _ in 0..7 {
+                assert_eq!(wheel.turn(-0.125, now), None);
+            }
+            assert_eq!(wheel.turn(-0.125, now), Some(1));
+        }
+    }
+
+    #[test]
+    fn turning_back_or_pausing_starts_the_wheel_over() {
+        let (mut wheel, now) = (Wheel::default(), Instant::now());
+        assert_eq!(wheel.turn(-0.75, now), None);
+        assert_eq!(wheel.turn(0.5, now), None);
+        assert_eq!(wheel.turn(0.5, now), Some(-1));
+        assert_eq!(wheel.turn(-0.75, now), None);
+        let later = now + WHEEL_PAUSE + Duration::from_millis(1);
+        assert_eq!(wheel.turn(-0.75, later), None);
+        assert_eq!(wheel.turn(-0.25, later), Some(1));
     }
 }
