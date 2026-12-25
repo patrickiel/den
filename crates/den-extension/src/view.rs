@@ -192,10 +192,14 @@ pub struct Span {
     /// A click sends this action, with `data`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action: String,
+    /// A double-click sends this action, with `data`, in place of the row's
+    /// [`actions::OPEN`]. A single click still selects the row.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub double_action: String,
     /// The name of its own right-click menu in [`Content::menus`], in place of the row's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub menu: String,
-    /// Sent with its action and its menu's picks (a branch's name).
+    /// Sent with its actions and its menu's picks (a branch's name).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
 }
@@ -250,6 +254,12 @@ impl Span {
 
     pub fn action(mut self, action: impl Into<String>, data: impl Into<String>) -> Self {
         self.action = action.into();
+        self.data = data.into();
+        self
+    }
+
+    pub fn double_action(mut self, action: impl Into<String>, data: impl Into<String>) -> Self {
+        self.double_action = action.into();
         self.data = data.into();
         self
     }

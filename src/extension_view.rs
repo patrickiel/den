@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 
 use den_extension::events;
@@ -54,6 +55,8 @@ const SHARE_MIN: f32 = 160.;
 const DETAIL_MIN: usize = 6;
 /// The details' text beside the diffs is at least this wide.
 const TEXT_MIN: f32 = 160.;
+/// How long after a click a second one can make it a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// A column's edge being dragged in the header.
 struct ColumnResize;
@@ -149,6 +152,8 @@ pub struct ExtensionView {
     pub(crate) detail_width: Option<f32>,
     /// The text's edge being dragged: the mouse's x and the width when it began.
     width_resize: Option<(Pixels, Pixels)>,
+    /// A click on a span that a double-click acts on, to select its row.
+    late_select: Option<Task<()>>,
     /// Where the details' text is, caught as it paints.
     text_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The root's repository, for the diff; looked up once.
@@ -198,6 +203,7 @@ impl ExtensionView {
             diffs: None,
             detail_width: None,
             width_resize: None,
+            late_select: None,
             text_bounds: Rc::default(),
             top: None,
             _subscriptions: vec![
@@ -244,8 +250,25 @@ impl ExtensionView {
         extensions::view_event(&self.id, events::VIEW_ACTION, data, cx);
     }
 
+    /// Select `row`, or close its details if they are open, once a second
+    /// click can no longer follow. Opening the details may scroll the rows,
+    /// which would put another span under that click.
+    fn select_later(&mut self, row: String, cx: &mut Context<Self>) {
+        self.late_select = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DOUBLE_CLICK).await;
+            _ = this.update(cx, |this, cx| {
+                let open = this.content(cx).is_some_and(|content| {
+                    content.selected.as_ref() == Some(&row)
+                        && content.detail.as_ref().is_some_and(|d| !d.is_empty())
+                });
+                this.select((!open).then_some(row), cx);
+            });
+        }));
+    }
+
     /// Select a row (none closes the details) here at once, and tell the extension.
     fn select(&mut self, row: Option<String>, cx: &mut Context<Self>) {
+        self.late_select = None;
         let content = cx
             .global_mut::<Extensions>()
             .view_mut(&self.id, &self.root, &self.view);
@@ -845,6 +868,24 @@ impl ExtensionView {
                     cx.stop_propagation();
                     this.send(&action, Some(&row), Some(&data), None, cx);
                 }));
+        } else if !span.double_action.is_empty() {
+            let (action, data, row) = (
+                span.double_action.clone(),
+                span.data.clone(),
+                row.to_string(),
+            );
+            element = element.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.focus_handle.focus(window, cx);
+                match event.click_count() {
+                    0 | 1 => this.select_later(row.clone(), cx),
+                    2 => {
+                        this.late_select = None;
+                        this.send(&action, Some(&row), Some(&data), None, cx);
+                    }
+                    _ => {}
+                }
+            }));
         }
         if !span.menu.is_empty() {
             let target = self.menu_target.clone();

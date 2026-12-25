@@ -333,6 +333,7 @@ host.set_view(&root, "my-view", &content)?;
 | `Column` | A `width` in pixels, `fit` to its widest cell, or neither to share the space left; `fixed` keeps the user from resizing it. The user drags a column's edge to resize it and double-clicks it to fit it (a column sharing the space left, next to a `fixed` one, takes the width dragged to, and a double-click gives it back the share); columns wider than the tab scroll sideways, with a scrollbar |
 | `Graph` | Lines and dots in lanes, drawn across a row: a lane change is a curve, `dashed` and `hollow` are there for "not committed yet" |
 | `menus` | Right-click menus by name, for rows (`Row::menu`), spans (`Span::menu`, sent with its `data`) and detail lines |
+| `Span::action`, `Span::double_action` | What a click or a double-click on a span sends, with its `data`; with only a `double_action`, a single click still selects the row |
 | `selected`, `highlighted` | The selected row (den scrolls to it) and rows marked as found |
 | `detail` | The selected row's details, opened under it (the user can resize them, and close them with a button, Escape or another click on the row); spans and lines can send actions. The changes of the lines with a `diff` (the files a commit changed) show beside the details, one after another; a click on such a line scrolls to its change, a double-click sends the line's action |
 | `message`, `more` | Text in place of an empty list; a "Load more" row at the end |
