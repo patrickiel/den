@@ -57,9 +57,12 @@ add-zsh-hook precmd __den_precmd
 # Every `claude` in this tab reports to it (finished, needs input). An alias
 # of yours would turn the definition into a parse error, so it goes first,
 # on a line of its own: a block is parsed whole before it runs.
+# It is told that this terminal shows pictures: it knows only some by name.
 unalias claude 2>/dev/null
 if [[ -n "$DEN_CLAUDE_HOOKS" ]]; then
-  claude() { command claude --settings "$DEN_CLAUDE_HOOKS" "$@" }
+  claude() { CLAUDE_CODE_FORCE_TERMINAL_IMAGES="${CLAUDE_CODE_FORCE_TERMINAL_IMAGES-$DEN_CLAUDE_IMAGES}" command claude --settings "$DEN_CLAUDE_HOOKS" "$@" }
+elif [[ -n "$DEN_CLAUDE_IMAGES" ]]; then
+  claude() { CLAUDE_CODE_FORCE_TERMINAL_IMAGES="${CLAUDE_CODE_FORCE_TERMINAL_IMAGES-$DEN_CLAUDE_IMAGES}" command claude "$@" }
 fi
 # It is told which terminal it is in: it shows pictures only in terminals it
 # knows by name.
@@ -98,9 +101,12 @@ PROMPT_COMMAND="__den_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 # Every `claude` in this tab reports to it (finished, needs input). An alias
 # of yours would turn the definition into a parse error, so it goes first,
 # on a line of its own: a block is parsed whole before it runs.
+# It is told that this terminal shows pictures: it knows only some by name.
 unalias claude 2>/dev/null
 if [ -n "$DEN_CLAUDE_HOOKS" ]; then
-  claude() { command claude --settings "$DEN_CLAUDE_HOOKS" "$@"; }
+  claude() { CLAUDE_CODE_FORCE_TERMINAL_IMAGES="${CLAUDE_CODE_FORCE_TERMINAL_IMAGES-$DEN_CLAUDE_IMAGES}" command claude --settings "$DEN_CLAUDE_HOOKS" "$@"; }
+elif [ -n "$DEN_CLAUDE_IMAGES" ]; then
+  claude() { CLAUDE_CODE_FORCE_TERMINAL_IMAGES="${CLAUDE_CODE_FORCE_TERMINAL_IMAGES-$DEN_CLAUDE_IMAGES}" command claude "$@"; }
 fi
 # It is told which terminal it is in: it shows pictures only in terminals it
 # knows by name.
@@ -166,10 +172,12 @@ pub fn configure(cmd: &mut CommandBuilder, shell: &str, pane: u64, command: Opti
     if let Some(notify) = agent::codex_notify(pane) {
         cmd.env("DEN_CODEX_NOTIFY", notify);
     }
-    // Codex shows pictures (Kitty graphics, which den draws) only in the
-    // terminals it knows by name; of those, WezTerm asks least else of den.
+    // Claude Code and Codex show pictures (Kitty graphics, which den draws)
+    // only in the terminals they know by name. Claude Code has a variable for
+    // the others; of those Codex knows, WezTerm asks least else of den.
     // Not through a Windows console, which may not pass them on.
     if cfg!(not(windows)) {
+        cmd.env("DEN_CLAUDE_IMAGES", "1");
         cmd.env("DEN_CODEX_TERM_PROGRAM", "WezTerm");
     }
     if let Some(command) = command {
@@ -268,5 +276,50 @@ mod tests {
             .expect("zshrc restores ZDOTDIR");
         assert!(restore < ZSHRC.find("eval \"$__den_init\"").unwrap());
         assert!(ZSHRC.contains("unalias claude") && BASHRC.contains("unalias claude"));
+    }
+
+    /// The `claude` wrappers, run by the shells here, with a `claude` that
+    /// says what it was given.
+    #[cfg(unix)]
+    #[test]
+    fn claude_is_told_the_terminal_shows_pictures() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("den-claude-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("claude");
+        let says = "#!/bin/sh\necho \"[$CLAUDE_CODE_FORCE_TERMINAL_IMAGES] $*\"\n";
+        std::fs::write(&fake, says).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        for (shell, rc) in [("bash", BASHRC), ("zsh", ZSHRC)] {
+            // Only the wrappers: not the machine's own profile.
+            let from = rc.find("unalias claude").unwrap();
+            let to = from + rc[from..].find("\nfi\n").unwrap() + 4;
+            let run = |vars: &[(&str, &str)]| {
+                let out = std::process::Command::new(shell)
+                    .args(["-c", &format!("{}\nclaude -p hi", &rc[from..to])])
+                    .env_clear()
+                    .env("PATH", &path)
+                    .envs(vars.iter().copied())
+                    .output()
+                    .ok()?;
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            };
+            // (No zsh on this machine.)
+            let Some(both) = run(&[("DEN_CLAUDE_HOOKS", "h.json"), ("DEN_CLAUDE_IMAGES", "1")])
+            else {
+                continue;
+            };
+            assert_eq!(both, "[1] --settings h.json -p hi", "{shell}");
+            assert_eq!(run(&[("DEN_CLAUDE_IMAGES", "1")]).unwrap(), "[1] -p hi");
+            assert_eq!(run(&[]).unwrap(), "[] -p hi");
+            // The user's own choice stands.
+            let own = ("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "0");
+            assert_eq!(
+                run(&[("DEN_CLAUDE_IMAGES", "1"), own]).unwrap(),
+                "[0] -p hi"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

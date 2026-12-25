@@ -29,6 +29,9 @@ impl TerminalElement {
     }
 }
 
+/// A picture: where it goes, the part of that which shows, its pixels.
+type Picture = (Bounds<Pixels>, Bounds<Pixels>, Arc<RenderImage>);
+
 /// Everything to paint, laid out in prepaint.
 #[derive(Default)]
 pub struct Plan {
@@ -41,9 +44,8 @@ pub struct Plan {
     cursor_text: Option<(Point<Pixels>, ShapedLine)>,
     underlines: Vec<(Bounds<Pixels>, Hsla)>,
     /// Pictures (`graphics`), by z-index: under the cell backgrounds, under
-    /// the text, over it; clipped to the grid.
-    pictures: [Vec<(Bounds<Pixels>, Arc<RenderImage>)>; 3],
-    grid: Bounds<Pixels>,
+    /// the text, over it.
+    pictures: [Vec<Picture>; 3],
     line_height: Pixels,
 }
 
@@ -155,6 +157,27 @@ fn push_rect(rects: &mut Vec<(Bounds<Pixels>, Hsla)>, bounds: Bounds<Pixels>, co
     rects.push((bounds, color));
 }
 
+/// How far past its place, on each side, an enlarged picture is drawn (and
+/// masked): `shown` pixels of the screen for `pixels` of its own. Smoothing
+/// reads up to half a pixel past the picture's edge, where the atlas has
+/// other pictures.
+fn overdraw(shown: f32, pixels: f32) -> f32 {
+    let scale = shown / pixels.max(1.);
+    if scale < 1.05 || pixels < 2. {
+        return 0.;
+    }
+    ((scale - 1.) / (2. - 2. / pixels)).ceil()
+}
+
+/// Which of `Plan::pictures` a z-index goes in.
+fn layer(z: i32) -> usize {
+    match z {
+        z if z < -1_073_741_824 => 0,
+        z if z < 0 => 1,
+        _ => 2,
+    }
+}
+
 impl TerminalPanel {
     fn plan(&self, focused: bool, window: &mut Window, cx: &App) -> Plan {
         let theme = cx.theme();
@@ -183,6 +206,7 @@ impl TerminalPanel {
         let mut segments: Vec<Segment> = Vec::new();
         // The pictures with cells on the screen: where each starts.
         let mut pictures: HashMap<u64, (i32, i32)> = HashMap::new();
+        let mut placeholders = graphics::Placeholders::default();
         // The cell under the cursor: its character, style, width, and
         // whether it is drawn as a shape rather than text.
         let mut cursor_cell: Option<(char, Style, usize, bool)> = None;
@@ -209,6 +233,10 @@ impl TerminalPanel {
                     .entry(key)
                     .or_insert((row as i32 - dy as i32, col as i32 - dx as i32));
             }
+            let placeholder = item.cell.c == graphics::PLACEHOLDER;
+            if placeholder {
+                placeholders.push(row, col, item.cell);
+            }
             let flags = item.cell.flags;
             let mut fg = hsla(&mut last_fg, item.cell.fg, true);
             let mut bg = hsla(&mut last_bg, item.cell.bg, false);
@@ -233,7 +261,7 @@ impl TerminalPanel {
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let ch = if flags.contains(Flags::HIDDEN) {
+            let ch = if placeholder || flags.contains(Flags::HIDDEN) {
                 ' '
             } else {
                 item.cell.c
@@ -269,7 +297,7 @@ impl TerminalPanel {
                 push_arms(&mut plan.shapes, bounds.origin, cell, arms, scale, fg);
                 continue;
             }
-            if ch == ' ' && !style.underline && !style.strike {
+            if placeholder || (ch == ' ' && !style.underline && !style.strike) {
                 continue;
             }
             let ascii = ch.is_ascii();
@@ -295,7 +323,7 @@ impl TerminalPanel {
             }
         }
         plan.selection = selection_rects;
-        plan.grid = Bounds::new(
+        let grid = Bounds::new(
             origin,
             size(
                 cell.width * self.columns as f32,
@@ -316,12 +344,29 @@ impl TerminalPanel {
                 corner,
                 size(cell.width * p.cols as f32, cell.height * p.rows as f32),
             );
-            let layer = match p.z {
-                z if z < -1_073_741_824 => 0,
-                z if z < 0 => 1,
-                _ => 2,
+            plan.pictures[layer(p.z)].push((bounds, grid, p.render.clone()));
+        }
+        for shown in placeholders.finish() {
+            let Some(p) = self
+                .graphics
+                .virtual_placement(shown.image, shown.placement)
+            else {
+                continue;
             };
-            plan.pictures[layer].push((bounds, p.render.clone()));
+            let (x, y, w, h) = p.fitted((cell.width.as_f32(), cell.height.as_f32()));
+            let corner = point(
+                origin.x + cell.width * shown.start.1 as f32 + px(x),
+                origin.y + cell.height * shown.start.0 as f32 + px(y),
+            );
+            let part = Bounds::new(
+                at(shown.rows.start, shown.cols.start),
+                size(
+                    cell.width * shown.cols.len() as f32,
+                    cell.height * shown.rows.len() as f32,
+                ),
+            );
+            let bounds = Bounds::new(corner, size(px(w), px(h)));
+            plan.pictures[layer(p.z)].push((bounds, part, p.render.clone()));
         }
 
         let shape = |text: String, style: &Style, color: Hsla, window: &mut Window| {
@@ -488,10 +533,25 @@ impl Element for TerminalElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
-        let grid = plan.grid;
-        let pictures = |layer: Vec<(Bounds<Pixels>, Arc<RenderImage>)>, window: &mut Window| {
-            for (bounds, image) in layer {
-                _ = window.paint_image(grid, bounds, Corners::default(), image, 0, false);
+        let pictures = |layer: Vec<Picture>, window: &mut Window| {
+            let scale = window.scale_factor();
+            for (bounds, part, image) in layer {
+                let pixels = image.size(0);
+                let (w, h) = (bounds.size.width, bounds.size.height);
+                let past = |shown: Pixels, pixels: DevicePixels| {
+                    px(overdraw(shown.as_f32() * scale, pixels.0 as f32) / scale)
+                };
+                let (x, y) = (past(w, pixels.width), past(h, pixels.height));
+                let drawn = Bounds::new(
+                    point(bounds.origin.x - x, bounds.origin.y - y),
+                    size(w + x * 2., h + y * 2.),
+                );
+                let mask = ContentMask {
+                    bounds: part.intersect(&bounds),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    _ = window.paint_image(drawn, drawn, Corners::default(), image, 0, false);
+                });
             }
         };
         let [under_all, under_text, over_text] = std::mem::take(&mut plan.pictures);
@@ -524,7 +584,7 @@ impl Element for TerminalElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{glyphs, push_arms, push_rect};
+    use super::{glyphs, overdraw, push_arms, push_rect};
     use gpui_kit::{Bounds, Hsla, Pixels, point, px, size};
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
@@ -542,6 +602,19 @@ mod tests {
         // A half block beside a full one keeps its own height.
         push_rect(&mut rects, rect(16., 0., 8., 8.), color);
         assert_eq!(rects.len(), 2);
+    }
+
+    #[test]
+    fn an_enlarged_picture_is_never_read_past_its_edge() {
+        // As large as it is, or smaller: drawn as it is.
+        assert_eq!(overdraw(200., 200.), 0.);
+        assert_eq!(overdraw(90., 200.), 0.);
+        for (shown, pixels) in [(1088., 640.), (680., 400.), (900., 10.), (40., 2.)] {
+            let past = overdraw(shown, pixels);
+            // The first pixel shown is read half a pixel in, or more.
+            let scale = (shown + past * 2.) / pixels;
+            assert!((past + 0.5) / scale >= 0.499, "{shown} of {pixels}");
+        }
     }
 
     #[test]

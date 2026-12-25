@@ -12,16 +12,23 @@
 //! is reflowed with it, and goes with the text that is erased or written over
 //! it. Painting looks the tags up in the cells it draws (`element.rs`).
 //!
+//! A virtual placement (`U=1`, as Claude Code sends) shows nowhere itself: the
+//! program writes `PLACEHOLDER` characters, whose colour names the image and
+//! whose combining marks the cell of it. `Placeholders` finds those on the
+//! screen, and only they show the picture: text written over some of them
+//! covers that part.
+//!
 //! Supported: transmission in one piece or in chunks, inline, from a file, a
 //! temporary file or (on Linux) shared memory; PNG, RGB and RGBA, zlib
 //! compressed or not; placement at the cursor with a source rectangle, a size
 //! in cells, an offset in the first cell and a z-index; deletion by any of
-//! the criteria; queries. Not supported: animation, Unicode placeholders
-//! (`U=1`) and placements relative to others.
+//! the criteria; queries; Unicode placeholders. Not supported: animation and
+//! placements relative to others.
 
 use std::{
     collections::HashMap,
     io::Read as _,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -32,7 +39,7 @@ use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Line},
     term::cell::{Cell, Hyperlink},
-    vte::ansi::Processor,
+    vte::ansi::{Color, Processor},
 };
 use base64::Engine as _;
 use gpui_kit::RenderImage;
@@ -50,6 +57,37 @@ const MAX_CELLS: u32 = 1_000;
 /// Placements are let go of past this many when their cells are gone.
 const PLACEMENTS: usize = 256;
 
+/// The character that stands for a cell of a picture.
+pub const PLACEHOLDER: char = '\u{10EEEE}';
+/// The combining marks that number a placeholder's row, its column and the
+/// top byte of its image's id, in order: the first is 0. (The protocol's
+/// `rowcolumn-diacritics.txt`, as first and last of each run.)
+#[rustfmt::skip]
+const MARKS: [(u32, u32); 86] = [
+    (0x305, 0x305), (0x30d, 0x30e), (0x310, 0x310), (0x312, 0x312),
+    (0x33d, 0x33f), (0x346, 0x346), (0x34a, 0x34c), (0x350, 0x352),
+    (0x357, 0x357), (0x35b, 0x35b), (0x363, 0x36f), (0x483, 0x487),
+    (0x592, 0x595), (0x597, 0x599), (0x59c, 0x5a1), (0x5a8, 0x5a9),
+    (0x5ab, 0x5ac), (0x5af, 0x5af), (0x5c4, 0x5c4), (0x610, 0x617),
+    (0x657, 0x65b), (0x65d, 0x65e), (0x6d6, 0x6dc), (0x6df, 0x6e2),
+    (0x6e4, 0x6e4), (0x6e7, 0x6e8), (0x6eb, 0x6ec), (0x730, 0x730),
+    (0x732, 0x733), (0x735, 0x736), (0x73a, 0x73a), (0x73d, 0x73d),
+    (0x73f, 0x741), (0x743, 0x743), (0x745, 0x745), (0x747, 0x747),
+    (0x749, 0x74a), (0x7eb, 0x7f1), (0x7f3, 0x7f3), (0x816, 0x819),
+    (0x81b, 0x823), (0x825, 0x827), (0x829, 0x82d), (0x951, 0x951),
+    (0x953, 0x954), (0xf82, 0xf83), (0xf86, 0xf87), (0x135d, 0x135f),
+    (0x17dd, 0x17dd), (0x193a, 0x193a), (0x1a17, 0x1a17), (0x1a75, 0x1a7c),
+    (0x1b6b, 0x1b6b), (0x1b6d, 0x1b73), (0x1cd0, 0x1cd2), (0x1cda, 0x1cdb),
+    (0x1ce0, 0x1ce0), (0x1dc0, 0x1dc1), (0x1dc3, 0x1dc9), (0x1dcb, 0x1dcc),
+    (0x1dd1, 0x1de6), (0x1dfe, 0x1dfe), (0x20d0, 0x20d1), (0x20d4, 0x20d7),
+    (0x20db, 0x20dc), (0x20e1, 0x20e1), (0x20e7, 0x20e7), (0x20e9, 0x20e9),
+    (0x20f0, 0x20f0), (0x2cef, 0x2cf1), (0x2de0, 0x2dff), (0xa66f, 0xa66f),
+    (0xa67c, 0xa67d), (0xa6f0, 0xa6f1), (0xa8e0, 0xa8f1), (0xaab0, 0xaab0),
+    (0xaab2, 0xaab3), (0xaab7, 0xaab8), (0xaabe, 0xaabf), (0xaac1, 0xaac1),
+    (0xfe20, 0xfe26), (0x10a0f, 0x10a0f), (0x10a38, 0x10a38), (0x1d185, 0x1d189),
+    (0x1d1aa, 0x1d1ad), (0x1d242, 0x1d244),
+];
+
 /// A piece of output: text for the parser, or what den answers itself.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Piece<'a> {
@@ -58,10 +96,13 @@ pub enum Piece<'a> {
     Graphics(&'a [u8]),
     /// `CSI 16 t`: the size of a cell in pixels.
     CellSize,
+    /// `CSI > q` (XTVERSION): the terminal's name and version. Claude Code asks
+    /// for the cell size, and draws in synchronized updates, once it knows.
+    Version,
 }
 
-/// Takes graphics commands (and `CSI 16 t`, which the parser does not answer)
-/// out of the output, across reads that split them.
+/// Takes graphics commands (and the questions in `ASKS`, which the parser
+/// does not answer) out of the output, across reads that split them.
 #[derive(Default)]
 pub struct Splitter {
     /// The end of the last read, when it could be the start of a sequence.
@@ -73,7 +114,11 @@ pub struct Splitter {
 }
 
 const APC: &[u8] = b"\x1b_G";
-const CELL_SIZE: &[u8] = b"\x1b[16t";
+const ASKS: [(&[u8], Piece<'static>); 3] = [
+    (b"\x1b[16t", Piece::CellSize),
+    (b"\x1b[>q", Piece::Version),
+    (b"\x1b[>0q", Piece::Version),
+];
 
 impl Splitter {
     pub fn split(&mut self, input: &[u8], each: &mut dyn FnMut(Piece<'_>)) {
@@ -105,12 +150,14 @@ impl Splitter {
                     return;
                 }
                 text = at;
-            } else if rest.starts_with(CELL_SIZE) {
+            } else if let Some((ask, piece)) =
+                ASKS.into_iter().find(|(ask, _)| rest.starts_with(ask))
+            {
                 flush(each);
-                each(Piece::CellSize);
-                at = esc + CELL_SIZE.len();
+                each(piece);
+                at = esc + ask.len();
                 text = at;
-            } else if APC.starts_with(rest) || CELL_SIZE.starts_with(rest) {
+            } else if APC.starts_with(rest) || ASKS.iter().any(|(ask, _)| ask.starts_with(rest)) {
                 // The read ends on what may be the start of one.
                 flush(each);
                 self.carry = rest.to_vec();
@@ -326,8 +373,183 @@ pub struct Placement {
     pub z: i32,
     /// Drawn on the alternate screen.
     alt: bool,
+    /// Virtual: shown where placeholders are, not in tagged cells.
+    unicode: bool,
     /// The picture: the image, or the part of it the source names.
     pub render: Arc<RenderImage>,
+}
+
+impl Placement {
+    /// Where a virtual placement's picture goes in its cells, `cell` pixels
+    /// each: as large as fits with its shape kept, in the middle. The left,
+    /// top, width and height.
+    pub fn fitted(&self, cell: (f32, f32)) -> (f32, f32, f32, f32) {
+        let area = (self.cols as f32 * cell.0, self.rows as f32 * cell.1);
+        let size = self.render.size(0);
+        let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+        let scale = (area.0 / w).min(area.1 / h);
+        let (w, h) = (w * scale, h * scale);
+        ((area.0 - w) / 2., (area.1 - h) / 2., w, h)
+    }
+}
+
+/// A rectangle of the screen's cells that shows part of a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub image: u32,
+    /// The placement's id, 0 for any the image has.
+    pub placement: u32,
+    /// The screen row and column of the picture's first cell, which may be
+    /// off the screen or covered.
+    pub start: (i32, i32),
+    pub rows: Range<usize>,
+    pub cols: Range<usize>,
+}
+
+/// A placeholder, for the one to its right to go on from.
+struct Left {
+    at: (usize, usize),
+    colors: (Color, Option<Color>),
+    row: u32,
+    col: u32,
+    high: u32,
+}
+
+/// Finds the pictures in the placeholders on the screen.
+#[derive(Default)]
+pub struct Placeholders {
+    left: Option<Left>,
+    /// Neighbours in a row, a row at a time.
+    runs: Vec<Shown>,
+}
+
+impl Placeholders {
+    /// The next placeholder, at a screen row and column: rows from the top,
+    /// each from the left.
+    pub fn push(&mut self, row: usize, col: usize, cell: &Cell) {
+        let colors = (cell.fg, cell.underline_color());
+        let left = self
+            .left
+            .take()
+            .filter(|left| left.at == (row, col.wrapping_sub(1)) && left.colors == colors);
+        let mut marks = cell
+            .zerowidth()
+            .unwrap_or(&[])
+            .iter()
+            .map_while(|c| mark(*c));
+        // What a cell does not say follows from the one to its left.
+        let (y, x, high) = match (marks.next(), marks.next(), marks.next(), left) {
+            (None, _, _, Some(left)) => (left.row, left.col + 1, left.high),
+            (Some(y), None, _, Some(left)) if left.row == y => (y, left.col + 1, left.high),
+            (Some(y), Some(x), None, Some(left)) if (left.row, left.col + 1) == (y, x) => {
+                (y, x, left.high)
+            }
+            (y, x, high, _) => (y.unwrap_or(0), x.unwrap_or(0), high.unwrap_or(0)),
+        };
+        self.left = Some(Left {
+            at: (row, col),
+            colors,
+            row: y,
+            col: x,
+            high,
+        });
+        let shown = Shown {
+            image: high << 24 | number(cell.fg),
+            placement: colors.1.map_or(0, number),
+            start: (row as i32 - y as i32, col as i32 - x as i32),
+            rows: row..row + 1,
+            cols: col..col + 1,
+        };
+        match self.runs.last_mut() {
+            Some(run)
+                if run.cols.end == col
+                    && (Shown {
+                        cols: run.cols.clone(),
+                        ..shown.clone()
+                    }) == *run =>
+            {
+                run.cols.end += 1;
+            }
+            _ => self.runs.push(shown),
+        }
+    }
+
+    /// The rectangles they make: rows that go on from the one above are one.
+    pub fn finish(self) -> Vec<Shown> {
+        let mut found: Vec<Shown> = Vec::new();
+        let mut last = HashMap::new();
+        for run in self.runs {
+            let key = (run.image, run.placement, run.start, run.cols.clone());
+            let above = last.get(&key).copied();
+            match above.map(|i: usize| &mut found[i]) {
+                Some(above) if above.rows.end == run.rows.start => above.rows.end = run.rows.end,
+                _ => {
+                    last.insert(key, found.len());
+                    found.push(run);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The number a placeholder's combining mark stands for.
+fn mark(c: char) -> Option<u32> {
+    let c = c as u32;
+    let mut before = 0;
+    for (first, last) in MARKS {
+        if c < first {
+            return None;
+        }
+        if c <= last {
+            return Some(before + c - first);
+        }
+        before += last - first + 1;
+    }
+    None
+}
+
+/// The number a colour stands for: 24 bits, or its place in the palette.
+fn number(color: Color) -> u32 {
+    match color {
+        Color::Spec(rgb) => u32::from_be_bytes([0, rgb.r, rgb.g, rgb.b]),
+        Color::Indexed(index) => index as u32,
+        // Past the palette are the default colours, which name nothing.
+        Color::Named(name) if (name as u32) < 16 => name as u32,
+        Color::Named(_) => 0,
+    }
+}
+
+/// Text read off the screen, with spaces for the placeholders in it (none at
+/// the end of a line).
+pub fn without_placeholders(text: String) -> String {
+    if !text.contains(PLACEHOLDER) {
+        return text;
+    }
+    let clean = |line: &str| {
+        let mut out = String::with_capacity(line.len());
+        let mut marks = 0;
+        for c in line.chars() {
+            if c == PLACEHOLDER {
+                marks = 3;
+                out.push(' ');
+            } else if marks > 0 && mark(c).is_some() {
+                marks -= 1;
+            } else {
+                marks = 0;
+                out.push(c);
+            }
+        }
+        out.truncate(out.trim_end().len());
+        out
+    };
+    text.split('\n')
+        .map(|line| match line.contains(PLACEHOLDER) {
+            true => clean(line),
+            false => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A transmission arriving in chunks.
@@ -381,6 +603,14 @@ impl Graphics {
         self.placements.get(&key)
     }
 
+    /// The virtual placement a placeholder names; with no `id`, any the image has.
+    pub fn virtual_placement(&self, image: u32, id: u32) -> Option<&Placement> {
+        self.placements
+            .values()
+            .filter(|p| p.unicode && p.image == image && (id == 0 || p.id == id))
+            .min_by_key(|p| p.id)
+    }
+
     /// Everything goes: the terminal was reset.
     pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
         self.loading = None;
@@ -396,13 +626,6 @@ impl Graphics {
         parser: &mut Processor,
         env: &Env,
     ) -> Outcome {
-        // Inside a synchronized update (`CSI ? 2026 h`), as Codex draws its
-        // frames, the parser holds the text back until the update ends: what
-        // came before the command (the cursor moved to where the picture goes)
-        // is applied now, the rest of the frame as it comes.
-        if parser.sync_timeout().sync_timeout().is_some() {
-            parser.stop_sync(term);
-        }
         let (command, payload) = parse(body);
         let mut out = Outcome::default();
         // The next chunk of a transmission: only its `m` (and `q`) keys.
@@ -457,7 +680,10 @@ impl Graphics {
                 let result = self.place(id, &command, term, parser, env);
                 out.reply = reply(&command, id, &result);
             }
-            b'd' => self.delete(&command, term, &mut out),
+            b'd' => {
+                catch_up(term, parser);
+                self.delete(&command, term, &mut out);
+            }
             // Animation: not supported, and not answered.
             _ => {}
         }
@@ -590,10 +816,6 @@ impl Graphics {
         parser: &mut Processor,
         env: &Env,
     ) -> Result<(), String> {
-        if command.unicode {
-            // Unicode placeholders: the image is kept, nothing is drawn.
-            return Err("EINVAL:Unicode placeholders are not supported".into());
-        }
         self.used += 1;
         let used = self.used;
         let image = self
@@ -643,6 +865,28 @@ impl Graphics {
         }
         let key = self.next_placement;
         self.next_placement += 1;
+        if command.unicode {
+            // Nothing is drawn, nor does the cursor move. One without an id
+            // takes the place of the last.
+            self.placements
+                .retain(|_, p| !(p.unicode && p.image == id && p.id == command.placement));
+            self.placements.insert(
+                key,
+                Placement {
+                    image: id,
+                    id: command.placement,
+                    cols,
+                    rows,
+                    offset: (0, 0),
+                    z: command.z,
+                    alt: false,
+                    unicode: true,
+                    render,
+                },
+            );
+            return Ok(());
+        }
+        catch_up(term, parser);
         let alt = term
             .mode()
             .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
@@ -659,6 +903,7 @@ impl Graphics {
                 ),
                 z: command.z,
                 alt,
+                unicode: false,
                 render,
             },
         );
@@ -702,7 +947,7 @@ impl Graphics {
             }
         }
         self.placements
-            .retain(|key, p| p.alt != alt || live.contains(key));
+            .retain(|key, p| p.unicode || p.alt != alt || live.contains(key));
         self.collect_at = self.placements.len() * 2;
     }
 
@@ -760,7 +1005,7 @@ impl Graphics {
             b'z' => self
                 .placements
                 .iter()
-                .filter(|(_, p)| p.z == command.z)
+                .filter(|(_, p)| !p.unicode && p.z == command.z)
                 .map(|(key, _)| *key)
                 .collect(),
             b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => {
@@ -806,6 +1051,15 @@ impl Graphics {
                 }
             }
         }
+    }
+}
+
+/// Apply the text a synchronized update holds back (`CSI ? 2026 h`, as Codex
+/// draws its frames): what came before a command that goes by the cursor or
+/// the screen. The rest of the frame is applied as it comes.
+fn catch_up<L: EventListener>(term: &mut Term<L>, parser: &mut Processor) {
+    if parser.sync_timeout().sync_timeout().is_some() {
+        parser.stop_sync(term);
     }
 }
 
@@ -1019,7 +1273,10 @@ fn tag<L: EventListener>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Env, Files, Graphics, Piece, Splitter, parse, tag_of};
+    use super::{
+        Env, Files, Graphics, PLACEHOLDER, Piece, Placeholders, Shown, Splitter, mark, parse,
+        tag_of, without_placeholders,
+    };
     use alacritty_terminal::{
         Term,
         event::VoidListener,
@@ -1051,6 +1308,7 @@ mod tests {
                 Piece::Text(t) => format!("text:{}", String::from_utf8_lossy(t)),
                 Piece::Graphics(g) => format!("gfx:{}", String::from_utf8_lossy(g)),
                 Piece::CellSize => "cell".into(),
+                Piece::Version => "version".into(),
             })
         });
         out
@@ -1079,6 +1337,9 @@ mod tests {
         assert_eq!(pieces(&mut s, b"\\z"), ["gfx:a=t;QUJD", "text:z"]);
         assert_eq!(pieces(&mut s, b"\x1b[1"), Vec::<String>::new());
         assert_eq!(pieces(&mut s, b"6t"), ["cell"]);
+        assert_eq!(pieces(&mut s, b"a\x1b[>"), ["text:a"]);
+        assert_eq!(pieces(&mut s, b"0q\x1b[>q"), ["version", "version"]);
+        assert_eq!(pieces(&mut s, b"\x1b[>0c"), ["text:\x1b[>0c"]);
         // A carried escape that starts something else is text after all.
         assert_eq!(pieces(&mut s, b"\x1b"), Vec::<String>::new());
         assert_eq!(pieces(&mut s, b"[0m"), ["text:\x1b[0m"]);
@@ -1162,7 +1423,7 @@ mod tests {
             Piece::Graphics(body) => {
                 g.run(body, &mut term, &mut parser, &env);
             }
-            Piece::CellSize => {}
+            Piece::CellSize | Piece::Version => {}
         });
         assert_eq!(tags(&term), [(3, 5, 0, 0)]);
         // The rest of the frame was applied too.
@@ -1284,6 +1545,162 @@ mod tests {
                 g.placement(key).unwrap().rows
             ),
             (4, 1)
+        );
+    }
+
+    /// The pictures the placeholders on the screen show.
+    fn shown(term: &Term<VoidListener>) -> Vec<Shown> {
+        let grid = term.grid();
+        let mut placeholders = Placeholders::default();
+        for line in 0..grid.screen_lines() {
+            for col in 0..grid.columns() {
+                let cell = &grid[Line(line as i32)][Column(col)];
+                if cell.c == PLACEHOLDER {
+                    placeholders.push(line, col, cell);
+                }
+            }
+        }
+        placeholders.finish()
+    }
+
+    /// Rows `rows` of a picture `cols` wide, each cell marked with its row
+    /// and column, at the screen row `top` and column 3.
+    fn marked(top: usize, rows: std::ops::Range<usize>, cols: usize) -> String {
+        const M: [char; 4] = ['\u{305}', '\u{30d}', '\u{30e}', '\u{310}'];
+        rows.enumerate()
+            .map(|(i, row)| {
+                let cells: String = (0..cols)
+                    .flat_map(|col| [PLACEHOLDER, M[row], M[col]])
+                    .collect();
+                format!("\x1b[{};4H{cells}", top + i + 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marks_count_from_zero() {
+        assert_eq!(mark('\u{305}'), Some(0));
+        assert_eq!(mark('\u{30d}'), Some(1));
+        assert_eq!(mark('\u{33d}'), Some(5));
+        assert_eq!(mark('\u{1d244}'), Some(296));
+        assert_eq!(mark('\u{301}'), None);
+        assert_eq!(mark('a'), None);
+    }
+
+    #[test]
+    fn placeholders_show_a_virtual_placement() {
+        let (mut term, mut parser, mut g, env) = setup();
+        // As Claude Code does: the id in the text's colour, 0x010203.
+        let body = format!(
+            "a=T,U=1,q=2,f=32,s=10,v=10,i=66051,c=4,r=3,p=1;{}",
+            rgba(10, 10)
+        );
+        let out = g.run(body.as_bytes(), &mut term, &mut parser, &env);
+        assert_eq!(out.reply, None);
+        // Nothing is drawn by itself, and the cursor stays.
+        assert!(tags(&term).is_empty());
+        assert_eq!(term.grid().cursor.point.column.0, 0);
+
+        let text = format!("\x1b[38;2;1;2;3m{}\x1b[39m", marked(2, 0..3, 4));
+        parser.advance(&mut term, text.as_bytes());
+        let whole = Shown {
+            image: 66051,
+            placement: 0,
+            start: (2, 3),
+            rows: 2..5,
+            cols: 3..7,
+        };
+        assert_eq!(shown(&term), std::slice::from_ref(&whole));
+        let p = g.virtual_placement(66051, 0).unwrap();
+        assert_eq!((p.cols, p.rows), (4, 3));
+        // 40 by 60 pixels of cells for a square: 40 by 40, in the middle.
+        assert_eq!(p.fitted(env.cell), (0., 10., 40., 40.));
+        assert!(g.virtual_placement(66051, 2).is_none());
+
+        // Text over some of it covers that part only.
+        parser.advance(&mut term, b"\x1b[4;5Hxx");
+        let part = |rows, cols| Shown {
+            rows,
+            cols,
+            ..whole.clone()
+        };
+        assert_eq!(
+            shown(&term),
+            [
+                part(2..3, 3..7),
+                part(3..4, 3..4),
+                part(3..4, 6..7),
+                part(4..5, 3..7),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_picture_scrolled_partly_out_starts_off_the_screen() {
+        let (mut term, mut parser, ..) = setup();
+        let text = format!("\x1b[38;5;42m{}", marked(0, 2..4, 2));
+        parser.advance(&mut term, text.as_bytes());
+        let found = shown(&term);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].image, found[0].start), (42, (-2, 3)));
+        assert_eq!(found[0].rows, 0..2);
+    }
+
+    #[test]
+    fn placeholders_go_on_from_the_one_to_their_left() {
+        let (mut term, mut parser, ..) = setup();
+        // The row in the first only, then nothing; the id's top byte too, and
+        // the placement's id in the underline's colour.
+        let text = "\x1b[38;5;42m\x1b[58;5;7m\u{10EEEE}\u{30d}\u{305}\u{30e}\u{10EEEE}\u{10EEEE}\
+                    \x1b[38;5;43m\u{10EEEE}\u{305}\u{10EEEE}\u{305}";
+        parser.advance(&mut term, text.as_bytes());
+        let expected = |image, row: i32, cols: std::ops::Range<usize>| Shown {
+            image,
+            placement: 7,
+            start: (-row, cols.start as i32),
+            rows: 0..1,
+            cols,
+        };
+        assert_eq!(
+            shown(&term),
+            [expected(42 + (2 << 24), 1, 0..3), expected(43, 0, 3..5)]
+        );
+    }
+
+    #[test]
+    fn virtual_placements_go_by_id_only() {
+        let (mut term, mut parser, mut g, env) = setup();
+        let body = format!("a=T,U=1,q=2,f=32,s=10,v=20,i=5;{}", rgba(10, 20));
+        g.run(body.as_bytes(), &mut term, &mut parser, &env);
+        // Sent again, it takes the place of the last.
+        g.run(b"a=p,U=1,q=2,i=5,c=2,r=2", &mut term, &mut parser, &env);
+        assert_eq!(g.placements.len(), 1);
+        for all in ["a=d", "a=d,d=A", "a=d,d=z", "a=d,d=c"] {
+            g.run(all.as_bytes(), &mut term, &mut parser, &env);
+            assert!(g.virtual_placement(5, 0).is_some(), "{all}");
+        }
+        let out = g.run(b"a=d,d=I,i=5", &mut term, &mut parser, &env);
+        assert!(g.virtual_placement(5, 0).is_none());
+        assert_eq!(out.dropped.len(), 1);
+    }
+
+    #[test]
+    fn a_virtual_placement_leaves_a_synchronized_update_whole() {
+        let (mut term, mut parser, mut g, env) = setup();
+        parser.advance(&mut term, b"\x1b[?2026hx");
+        let body = format!("a=T,U=1,q=2,f=32,s=10,v=20,i=5;{}", rgba(10, 20));
+        g.run(body.as_bytes(), &mut term, &mut parser, &env);
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, ' ');
+        parser.advance(&mut term, b"\x1b[?2026l");
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, 'x');
+    }
+
+    #[test]
+    fn copied_text_has_no_placeholders() {
+        let text = "a\u{10EEEE}\u{305}\u{30d}\u{10EEEE}b e\u{305}\n│\u{10EEEE}\u{305}\n\nend ";
+        assert_eq!(
+            without_placeholders(text.into()),
+            "a  b e\u{305}\n│\n\nend "
         );
     }
 }

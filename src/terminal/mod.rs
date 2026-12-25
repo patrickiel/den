@@ -348,7 +348,7 @@ fn tail_text(term: &Term<Listener>, lines: usize, columns: usize, max: usize) ->
         Line(lines as i32 - 1),
         Column(columns.saturating_sub(1)),
     );
-    let text = term.bounds_to_string(start, end);
+    let text = graphics::without_placeholders(term.bounds_to_string(start, end));
     let lines: Vec<&str> = text.trim_end().lines().collect();
     lines[lines.len().saturating_sub(max)..].join("\n")
 }
@@ -1139,6 +1139,10 @@ impl TerminalPanel {
                 "\x1b[6;{};{}t",
                 cell.1, cell.0
             ))),
+            graphics::Piece::Version => self.events.send_event(TermEvent::PtyWrite(format!(
+                "\x1bP>|den {}\x1b\\",
+                env!("CARGO_PKG_VERSION")
+            ))),
         });
         self.graphics.splitter = splitter;
         for image in dropped {
@@ -1262,6 +1266,7 @@ impl TerminalPanel {
         let Some(text) = self
             .term
             .selection_to_string()
+            .map(graphics::without_placeholders)
             .filter(|text| !text.is_empty())
         else {
             return false;
