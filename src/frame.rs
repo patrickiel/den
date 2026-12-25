@@ -52,7 +52,7 @@ const MENU_MAX_HEIGHT: f32 = 480.;
 const MENU_WINDOW_MARGIN: f32 = 84.;
 const MENU_ROW_HEIGHT: f32 = 26.;
 /// The last rows of the menu, kept in view under the ones that scroll.
-const MENU_FOOTER_ROWS: usize = 2;
+const MENU_FOOTER_ROWS: usize = 3;
 /// The key context of the menu.
 const MENU_CONTEXT: &str = "WorkspacesMenu";
 
