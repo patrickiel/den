@@ -163,11 +163,7 @@ pub fn init(cx: &mut App) {
             .filter(|dir| crate::remote::is_dir_now(dir))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let program = data["program"].as_str().map(str::to_string);
-        let agent = data["agent"].as_bool().unwrap_or_else(|| {
-            program
-                .as_deref()
-                .is_some_and(|p| agent::resume(p, None, true).is_some())
-        });
+        let agent = saved_agent(data);
         let command = restored_command(data);
         let history = data["scrollback"].as_str().map(str::to_string);
         let launch = Launch {
@@ -187,6 +183,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", SendText("\t".into()), context),
         KeyBinding::new("shift-tab", SendText("\x1b[Z".into()), context),
     ]);
+}
+
+/// Whether a saved tab is a coding agent's. Older saves do not say: theirs is
+/// when its program is a known agent.
+pub fn saved_agent(data: &Value) -> bool {
+    data["agent"].as_bool().unwrap_or_else(|| {
+        data["program"]
+            .as_str()
+            .is_some_and(|p| agent::resume(p, None, true).is_some())
+    })
 }
 
 /// A saved tab returns to the conversation its hooks named. Older saves

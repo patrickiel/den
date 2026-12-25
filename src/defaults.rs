@@ -75,10 +75,6 @@ impl Defaults {
         self.list.clone()
     }
 
-    pub fn clear(&mut self) {
-        self.list.clear();
-    }
-
     /// The kind `group` is the default for, if any.
     pub fn get(&self, group: NodeId) -> Option<Kind> {
         self.list.iter().find(|d| d.node == group).map(|d| d.kind)

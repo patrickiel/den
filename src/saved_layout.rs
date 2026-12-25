@@ -110,12 +110,6 @@ pub fn restore(layout: Value, root: &Path) -> Value {
     layout
 }
 
-/// A layout preset, saved in another project, made fit
-/// for this one: no conversations or machine state, paths inside `root`.
-pub fn preset(layout: &Value, root: &Path) -> Value {
-    restore(shareable(layout, root), root)
-}
-
 /// `path` relative to `root` with forward slashes, when it is inside it.
 fn relative(path: &Path, root: &Path) -> Option<String> {
     // Linux tells paths apart by case; Windows and macOS do not.
@@ -139,9 +133,15 @@ fn relative(path: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{preset, relative, restore, shareable};
-    use serde_json::json;
+    use super::{relative, restore, shareable};
+    use serde_json::{Value, json};
     use std::path::Path;
+
+    /// A layout preset's tabs as they open in this project: no conversations
+    /// or machine state, paths inside `root`.
+    fn preset(layout: &Value, root: &Path) -> Value {
+        restore(shareable(layout, root), root)
+    }
 
     #[test]
     fn paths_inside_the_folder_become_relative() {

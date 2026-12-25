@@ -31,6 +31,7 @@ mod history;
 mod instance;
 mod keymap;
 mod layout;
+mod layout_switch;
 mod layout_view;
 mod overlays;
 mod pane;

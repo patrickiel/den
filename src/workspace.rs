@@ -71,6 +71,35 @@ pub struct LayoutState {
     pub floats: Vec<Float>,
 }
 
+impl LayoutState {
+    /// One empty group.
+    pub fn empty() -> Self {
+        Self {
+            root: Tree::new().root,
+            panes: HashMap::new(),
+            defaults: Vec::new(),
+            active: None,
+            floats: Vec::new(),
+        }
+    }
+
+    /// The tree, with the tabs that can open. Settings are a dialog now, and
+    /// pages open in the system's browser: such a tab in an older layout
+    /// goes, as does one the layout names but does not describe.
+    pub fn tree(&self) -> Tree {
+        let mut tree = Tree::with_floats(self.root.clone(), self.floats.clone());
+        for id in tree.panes() {
+            let opens = self.panes.get(&id).is_some_and(|saved| {
+                saved.kind != crate::panels::SETTINGS && saved.kind != "Browser"
+            });
+            if !opens {
+                tree.remove_tab(id);
+            }
+        }
+        tree
+    }
+}
+
 /// The taskbar's jump list: right-click den on the taskbar
 /// for its recent folders, each opening in a new window. Entries removed
 /// there leave the title bar's list too. GPUI fails the whole list without
@@ -192,8 +221,8 @@ fn layouts_menu(
         .item(
             PopupMenuItem::new("Reset Layout")
                 .icon(Icon::new(IconName::RotateCcw))
-                .on_click(move |_, _, cx| {
-                    _ = reset.update(cx, |this, cx| this.reset_layout(cx));
+                .on_click(move |_, window, cx| {
+                    _ = reset.update(cx, |this, cx| this.reset_layout(window, cx));
                 }),
         )
 }
@@ -633,7 +662,8 @@ impl Workspace {
 
     // -- State ---------------------------------------------------------------
 
-    /// Replace the arrangement with a saved one, making its panes anew.
+    /// Bring the session's arrangement back in a workspace just made, making
+    /// its panes. With tabs open, `switch_layout` keeps them.
     pub fn load_state(
         &mut self,
         value: serde_json::Value,
@@ -641,29 +671,48 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let state: LayoutState = serde_json::from_value(value)?;
-        let mut tree = Tree::with_floats(state.root, state.floats);
-        let mut panes = HashMap::new();
+        let tree = state.tree();
+        self.arrange(tree, state, window, cx);
+        self.note_visit();
+        self.sync_floats(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Switch to another layout with the tabs that are open: they move into
+    /// it, running on as they are, and only what it has besides them opens
+    /// (see `layout_switch`). On an error nothing has changed.
+    fn switch_layout(
+        &mut self,
+        layout: LayoutState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let open = serde_json::to_value(self.dump_state(cx))?;
+        let open = serde_json::from_value(crate::saved_layout::shareable(&open, &self.root))?;
+        let next = crate::layout_switch::switch(&layout, &open, self.tree.mint());
+        let next = crate::saved_layout::restore(serde_json::to_value(next)?, &self.root);
+        let next: LayoutState = serde_json::from_value(next)?;
+        let tree = Tree::with_floats(next.root.clone(), next.floats.clone());
+        self.arrange(tree, next, window, cx);
+        self.seen(self.active_group, cx);
+        self.changed(cx);
+        Ok(())
+    }
+
+    /// Take over `tree`, making the panes `state` describes for it.
+    fn arrange(
+        &mut self,
+        tree: Tree,
+        state: LayoutState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for id in tree.panes() {
-            match state.panes.get(&id) {
-                // Settings are a dialog now, and pages open in the system's
-                // browser; such a tab in an older layout goes.
-                Some(saved) if saved.kind == crate::panels::SETTINGS || saved.kind == "Browser" => {
-                    tree.remove_tab(id);
-                }
-                Some(saved) => {
-                    tree.reserve(id);
-                    panes.insert(id, pane::build(saved, window, cx));
-                }
-                // A tab the file names but does not describe has nothing to open.
-                None => {
-                    tree.remove_tab(id);
-                }
+            if let Some(saved) = state.panes.get(&id) {
+                let pane = pane::build(saved, window, cx);
+                self.track(id, pane, window, cx);
             }
-        }
-        self.panes.clear();
-        self.pane_subscriptions.clear();
-        for (id, pane) in panes {
-            self.track(id, pane, window, cx);
         }
         self.defaults = Defaults::from_saved(state.defaults, &tree);
         self.active_group = state
@@ -674,11 +723,6 @@ impl Workspace {
         self.tree = tree;
         self.maximized = None;
         self.last_active.clear();
-        self.history.clear();
-        self.note_visit();
-        self.sync_floats(cx);
-        cx.notify();
-        Ok(())
     }
 
     pub fn dump_state(&self, cx: &App) -> LayoutState {
@@ -695,14 +739,11 @@ impl Workspace {
         }
     }
 
-    fn reset_layout(&mut self, cx: &mut Context<Self>) {
-        self.panes.clear();
-        self.pane_subscriptions.clear();
-        self.tree = Tree::new();
-        self.defaults.clear();
-        self.active_group = self.tree.root.id();
-        self.history.clear();
-        self.changed(cx);
+    /// Back to one group, holding every open tab, with no default groups.
+    fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.switch_layout(LayoutState::empty(), window, cx) {
+            crate::toast::push(window, format!("Could not reset the layout: {err}"), cx);
+        }
     }
 
     fn track(&mut self, id: PaneId, pane: PaneRef, window: &mut Window, cx: &mut Context<Self>) {
@@ -2879,6 +2920,7 @@ impl Workspace {
 
     // -- Presets -------------------------------------------------------------
 
+    /// Switch to the layout saved as `name`; every open tab stays open.
     fn load_preset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(preset) = AppState::get(cx)
             .presets
@@ -2888,19 +2930,17 @@ impl Workspace {
         else {
             return;
         };
-        if let Err(err) = self.load_state(
-            crate::saved_layout::preset(&preset.layout, &self.root),
-            window,
-            cx,
-        ) {
+        let layout = crate::saved_layout::shareable(&preset.layout, &self.root);
+        let switched = serde_json::from_value(layout)
+            .map_err(anyhow::Error::from)
+            .and_then(|layout| self.switch_layout(layout, window, cx));
+        if let Err(err) = switched {
             crate::toast::push(
                 window,
                 format!("Could not load layout \"{name}\": {err}"),
                 cx,
             );
-            return;
         }
-        self.changed(cx);
     }
 
     /// Keep the arrangement as a named preset: the groups, splits, terminals
@@ -3684,7 +3724,7 @@ impl Workspace {
                         this,
                         "Reset Layout",
                         &ResetLayout,
-                        |this, _, cx| this.reset_layout(cx),
+                        |this, window, cx| this.reset_layout(window, cx),
                         cx,
                     ))
                     .separator()
@@ -4239,7 +4279,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &SaveLayout, window, cx| this.prompt_save_preset(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ResetLayout, _, cx| this.reset_layout(cx)))
+            .on_action(
+                cx.listener(|this, _: &ResetLayout, window, cx| this.reset_layout(window, cx)),
+            )
             .on_action(cx.listener(|_, _: &CheckForUpdates, window, cx| {
                 crate::update::check_in_window(true, window, cx)
             }))

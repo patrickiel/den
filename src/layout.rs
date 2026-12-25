@@ -120,6 +120,19 @@ impl Node {
         }
     }
 
+    fn shift(&mut self, by: u64) {
+        match self {
+            Node::Split { id, children, .. } => {
+                *id += by;
+                children.iter_mut().for_each(|child| child.shift(by));
+            }
+            Node::Group { id, tabs, .. } => {
+                *id += by;
+                tabs.iter_mut().for_each(|tab| *tab += by);
+            }
+        }
+    }
+
     /// The groups under this node, in order.
     pub fn groups(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
@@ -304,10 +317,15 @@ impl Tree {
         id
     }
 
-    /// Ids handed out elsewhere (panes restored with their saved ids) must
-    /// not be minted again.
-    pub fn reserve(&mut self, id: u64) {
-        self.next_id = self.next_id.max(id + 1);
+    /// Raise every id (nodes, floats and tabs) by `by`, past those of
+    /// another tree this one is to share tabs with.
+    pub fn shift(&mut self, by: u64) {
+        self.root.shift(by);
+        for float in &mut self.floats {
+            float.id += by;
+            float.root.shift(by);
+        }
+        self.next_id += by;
     }
 
     pub fn find(&self, id: NodeId) -> Option<&Node> {
@@ -572,6 +590,24 @@ impl Tree {
             *active -= 1;
         }
         Some(group)
+    }
+
+    /// Put the tab `new` where `old` is; false when `old` is nowhere.
+    pub fn replace_tab(&mut self, old: PaneId, new: PaneId) -> bool {
+        let slot = self
+            .group_of(old)
+            .and_then(|group| self.find_mut(group))
+            .and_then(|node| match node {
+                Node::Group { tabs, .. } => tabs.iter_mut().find(|tab| **tab == old),
+                Node::Split { .. } => None,
+            });
+        match slot {
+            Some(slot) => {
+                *slot = new;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Move a tab into `group` at `ix` (the end when `None`), showing it.

@@ -92,10 +92,6 @@ impl History {
             self.current = file.map(Entry::File);
         }
     }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 #[cfg(test)]
