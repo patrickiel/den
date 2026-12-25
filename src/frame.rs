@@ -650,17 +650,9 @@ impl Frame {
         // As the panes' tabs: a close button on each when Settings say so
         // (a middle-click closes either way).
         let close_buttons = Settings::get(cx).tab_close_button;
-        let bold = Font {
-            weight: FontWeight::BOLD,
-            ..font.clone()
-        };
         let texts: Vec<Pixels> = labels
             .iter()
-            .enumerate()
-            .map(|(ix, label)| {
-                let font = if ix == self.active { &bold } else { &font };
-                self.label_width(label, font, window).min(px(LABEL_MAX))
-            })
+            .map(|label| self.label_width(label, &font, window).min(px(LABEL_MAX)))
             .collect();
         let widths: Vec<Pixels> = texts
             .iter()
@@ -752,8 +744,7 @@ impl Frame {
     }
 
     fn label_width(&self, label: &str, font: &Font, window: &Window) -> Pixels {
-        let key = format!("{label}\u{0}{:?}", font.weight);
-        if let Some(width) = self.label_widths.borrow().get(&key) {
+        if let Some(width) = self.label_widths.borrow().get(label) {
             return *width;
         }
         let mut seen = HashMap::new();
@@ -765,7 +756,9 @@ impl Frame {
             px(LABEL_SIZE),
             false,
         );
-        self.label_widths.borrow_mut().insert(key, width);
+        self.label_widths
+            .borrow_mut()
+            .insert(label.to_string(), width);
         width
     }
 
@@ -833,7 +826,6 @@ impl Frame {
                     .flex_none()
                     .w(text + px(1.))
                     .truncate()
-                    .when(active, |name| name.font_weight(FontWeight::BOLD))
                     .child(label.clone()),
             )
             .when(close_button, |tab| {
