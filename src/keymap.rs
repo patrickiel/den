@@ -55,7 +55,12 @@ impl Global for Keymap {}
 /// Build the keymap: after every module that binds fixed keys (gpui's
 /// components, the terminal's Tab) and after the extensions started.
 pub fn init(cx: &mut App) {
-    let base = cx.key_bindings().borrow().bindings().cloned().collect();
+    let mut base: Vec<_> = cx.key_bindings().borrow().bindings().cloned().collect();
+    // Text fields paste with it as the terminal does; gpui gives them Ctrl+V only.
+    if !crate::ui::COMMAND_KEY {
+        let paste = gpui_kit::component::input::Paste;
+        base.push(KeyBinding::new("shift-insert", paste, Some("Input")));
+    }
     let mut commands = den_commands();
     for (extension, name, command) in crate::extensions::commands(cx) {
         let mut keys = normalize(&command.keybinding);
@@ -756,7 +761,7 @@ fn den_commands() -> Vec<Command> {
             "terminal.paste",
             "Terminal: Paste",
             crate::terminal::Paste,
-            &["ctrl-v", "ctrl-shift-v"],
+            &["ctrl-v", "ctrl-shift-v", "shift-insert"],
             &["cmd-v"],
         )
         .only_in(crate::terminal::TERMINAL),
@@ -953,13 +958,15 @@ mod tests {
                 .unwrap()
                 .partial_eq(&crate::CloseTab)
         );
-        // The terminal's own Ctrl+V, keys with Shift, and Ctrl+digit stay commands.
-        assert!(
-            run(&keymap, "ctrl-v", terminal)
-                .0
-                .unwrap()
-                .partial_eq(&crate::terminal::Paste)
-        );
+        // The terminal's own paste keys, keys with Shift, and Ctrl+digit stay commands.
+        for keys in ["ctrl-v", "shift-insert"] {
+            assert!(
+                run(&keymap, keys, terminal)
+                    .0
+                    .unwrap()
+                    .partial_eq(&crate::terminal::Paste)
+            );
+        }
         assert!(
             run(&keymap, "ctrl-1", terminal)
                 .0
